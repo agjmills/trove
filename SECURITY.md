@@ -136,7 +136,7 @@ Options:
 
 1. **Session Security**: All protected endpoints still require valid session authentication
 2. **Cookie Policy**: SameSite=Lax cookies prevent cross-site request forgery at the cookie level
-3. **Rate Limiting**: Authentication endpoints remain rate-limited (5 attempts/15 minutes)
+3. **Rate Limiting**: Login, registration, password change and share password endpoints are rate-limited per client IP (5 attempts/15 minutes). Behind a reverse proxy, set `TRUSTED_PROXY_CIDRS` so that clients are told apart
 4. **HTTPS**: Production deployments should always use HTTPS
 
 ### References

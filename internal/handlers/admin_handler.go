@@ -256,8 +256,7 @@ func (h *AdminHandler) ToggleAdmin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Toggle admin status
-	targetUser.IsAdmin = !targetUser.IsAdmin
-	if err := h.db.Save(&targetUser).Error; err != nil {
+	if err := h.db.Model(&targetUser).Update("is_admin", !targetUser.IsAdmin).Error; err != nil {
 		http.Error(w, "Failed to update user", http.StatusInternalServerError)
 		return
 	}
@@ -301,8 +300,7 @@ func (h *AdminHandler) UpdateUserQuota(w http.ResponseWriter, r *http.Request) {
 			"current_usage", targetUser.StorageUsed)
 	}
 
-	targetUser.StorageQuota = quota
-	if err := h.db.Save(&targetUser).Error; err != nil {
+	if err := h.db.Model(&targetUser).Update("storage_quota", quota).Error; err != nil {
 		http.Error(w, "Failed to update user quota", http.StatusInternalServerError)
 		return
 	}
@@ -337,51 +335,18 @@ func (h *AdminHandler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get all files for this user before deleting
-	var files []models.File
-	if err := h.db.Where("user_id = ?", userID).Find(&files).Error; err != nil {
-		logger.Error("Failed to fetch user files for deletion", "user_id", userID, "error", err)
-	}
-
-	// Delete user and their database records (folders, files metadata)
-	// Using a transaction to ensure consistency
-	if err := h.db.Transaction(func(tx *gorm.DB) error {
-		// Delete files metadata
-		if err := tx.Where("user_id = ?", userID).Delete(&models.File{}).Error; err != nil {
-			return err
-		}
-		// Delete folders
-		if err := tx.Where("user_id = ?", userID).Delete(&models.Folder{}).Error; err != nil {
-			return err
-		}
-		// Delete user
-		if err := tx.Delete(&targetUser).Error; err != nil {
-			return err
-		}
-		return nil
-	}); err != nil {
+	paths, err := purgeUser(h.db, targetUser.ID)
+	if err != nil {
+		logger.Error("Failed to delete user", "user_id", userID, "error", err)
 		http.Error(w, "Failed to delete user", http.StatusInternalServerError)
 		return
 	}
 
-	// Delete actual files from storage in the background
+	// Delete the stored files in the background, as this can take a while.
 	// TODO: Consider passing an app-lifecycle context for graceful shutdown support
 	// instead of context.Background() so long-running deletions can be canceled.
-	if len(files) > 0 {
-		go func(filesToDelete []models.File, username string) {
-			logger.Info("Starting background file deletion", "user", username, "file_count", len(filesToDelete))
-			deleted := 0
-			failed := 0
-			for _, file := range filesToDelete {
-				if err := h.storage.Delete(context.Background(), file.StoragePath); err != nil {
-					logger.Error("Failed to delete file from storage", "path", file.StoragePath, "error", err)
-					failed++
-				} else {
-					deleted++
-				}
-			}
-			logger.Info("Background file deletion complete", "user", username, "deleted", deleted, "failed", failed)
-		}(files, targetUser.Username)
+	if len(paths) > 0 {
+		go deleteObjects(context.Background(), h.storage, paths)
 	}
 
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
@@ -421,8 +386,11 @@ func (h *AdminHandler) ResetUserPassword(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	targetUser.PasswordHash = passwordHash
-	if err := h.db.Save(&targetUser).Error; err != nil {
+	// Also sign the user out everywhere.
+	if err := h.db.Model(&targetUser).Updates(map[string]any{
+		"password_hash":   passwordHash,
+		"session_version": gorm.Expr("session_version + 1"),
+	}).Error; err != nil {
 		http.Error(w, "Failed to update password", http.StatusInternalServerError)
 		return
 	}
@@ -467,6 +435,9 @@ func (h *AdminHandler) UpdateUserIDP(w http.ResponseWriter, r *http.Request) {
 	updates := map[string]any{
 		"identity_provider": idp,
 		"oidc_subject":      "", // always clear; re-linked on next OIDC login
+	}
+	if user.IdentityProvider != idp {
+		updates["session_version"] = gorm.Expr("session_version + 1") // sign out old sessions
 	}
 	if idp == "internal" {
 		updates["password_hash"] = "" // preserve safety: admin must reset password separately

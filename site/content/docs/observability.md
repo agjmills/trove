@@ -40,11 +40,12 @@ livenessProbe:
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `trove_http_requests_total` | Counter | HTTP requests by method, path, and status code |
+| `trove_http_requests_total` | Counter | HTTP requests by method, route (e.g. `/files/{id}`), and status class (e.g. `2xx`) |
 | `trove_http_request_duration_seconds` | Histogram | Request latency |
 | `trove_http_requests_in_flight` | Gauge | Current concurrent requests |
 | `trove_storage_usage_bytes` | Gauge | Storage used per user |
 | `trove_files_total` | Counter | File upload count |
+| `trove_files_deleted_total` | Counter | Permanently deleted files |
 | `trove_login_attempts_total` | Counter | Authentication attempts |
 
 > The metrics endpoint is unauthenticated. In production, restrict access with your reverse proxy or firewall.
@@ -71,6 +72,6 @@ In `ENV=development`, logs use a human-readable text format for easier local deb
 
 Log lines include:
 
-- `method`, `path`, `status`, `duration_ms` for every HTTP request
+- `method`, `path`, `status`, `duration_ms` for every HTTP request (share link tokens are left out)
 - `user_id` where relevant
 - Error messages and stack details when something goes wrong

@@ -8,10 +8,12 @@ import (
 	"github.com/alexedwards/scs/v2"
 	"gorm.io/gorm"
 
+	"github.com/agjmills/trove/internal/auth"
 	"github.com/agjmills/trove/internal/config"
 	"github.com/agjmills/trove/internal/database/models"
 	"github.com/agjmills/trove/internal/flash"
 	"github.com/agjmills/trove/internal/logger"
+	"github.com/agjmills/trove/internal/metrics"
 	"github.com/agjmills/trove/internal/oidc"
 )
 
@@ -111,12 +113,12 @@ func (h *OIDCHandler) Callback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Establish session
-	if err := h.sessionManager.RenewToken(r.Context()); err != nil {
+	if err := auth.StartSession(r.Context(), h.sessionManager, user); err != nil {
 		flash.Error(w, "Failed to create session. Please try again.")
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
-	h.sessionManager.Put(r.Context(), "user_id", int(user.ID))
+	metrics.RecordLogin(true)
 
 	http.Redirect(w, r, "/files", http.StatusSeeOther)
 }
@@ -191,7 +193,7 @@ func (h *OIDCHandler) syncAdminAndSave(tx *gorm.DB, user *models.User, claims oi
 	if h.cfg.OIDCAdminClaim != "" {
 		user.IsAdmin = claims.IsAdmin
 	}
-	return tx.Save(user).Error
+	return tx.Model(user).Select("oidc_subject", "is_admin").Updates(user).Error
 }
 
 // uniqueUsername returns base if unused, otherwise base_2, base_3, …

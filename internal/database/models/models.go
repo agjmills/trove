@@ -18,6 +18,7 @@ type User struct {
 	DeletedRetentionDays *int           `gorm:"column:trash_retention_days;default:null" json:"deleted_retention_days,omitempty"` // Per-user deleted items retention (nil = use system default)
 	IdentityProvider     string         `gorm:"not null;size:50;default:'internal'" json:"identity_provider"`                     // "internal" or "oidc"
 	OIDCSubject          string         `gorm:"column:oidc_subject;size:255;index" json:"-"`                                      // OIDC "sub" claim; set on first OIDC login
+	SessionVersion       int            `gorm:"not null;default:0" json:"-"`                                                      // Incremented to invalidate all existing sessions (e.g. on password change)
 	CreatedAt            time.Time      `json:"created_at"`
 	UpdatedAt            time.Time      `json:"updated_at"`
 	DeletedAt            gorm.DeletedAt `gorm:"index" json:"-"`
@@ -112,7 +113,7 @@ type UploadSession struct {
 	ChunkSize      int64                        `gorm:"not null" json:"chunk_size"`
 	ReceivedChunks int                          `gorm:"not null;default:0" json:"received_chunks"`
 	ChunksReceived datatypes.JSON               `gorm:"type:json" json:"chunks_received"`             // Array of chunk numbers received
-	Status         string                       `gorm:"size:20;default:'active';index" json:"status"` // active, completed, canceled, expired
+	Status         string                       `gorm:"size:20;default:'active';index" json:"status"` // active, completing, completed, canceled, expired
 	Hash           string                       `gorm:"size:64" json:"hash,omitempty"`                // Expected hash for verification (optional)
 	MimeType       string                       `gorm:"size:100" json:"mime_type"`
 	Tags           datatypes.JSONType[[]string] `json:"tags"`                      // Tags to apply to the completed file

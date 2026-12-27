@@ -3,6 +3,7 @@ package routes
 import (
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,8 +17,10 @@ import (
 
 	"github.com/agjmills/trove/internal/auth"
 	"github.com/agjmills/trove/internal/config"
+	"github.com/agjmills/trove/internal/database/models"
 	"github.com/agjmills/trove/internal/handlers"
 	"github.com/agjmills/trove/internal/logger"
+	"github.com/agjmills/trove/internal/metrics"
 	"github.com/agjmills/trove/internal/middleware"
 	"github.com/agjmills/trove/internal/oidc"
 	"github.com/agjmills/trove/internal/storage"
@@ -74,31 +77,92 @@ func isIPInCIDRs(ipStr string, cidrs []*net.IPNet) bool {
 	return false
 }
 
-// getClientIP extracts the client IP, preferring X-Real-IP or the leftmost
-// X-Forwarded-For entry if from a trusted proxy. For multi-hop proxy chains
-// (e.g., CDN → load balancer → app), X-Forwarded-For is parsed to get the
-// original client IP.
+// getClientIP returns the address of the client that made the request.
+//
+// Forwarding headers are only used if the connection comes from a trusted proxy,
+// since anyone can send them. X-Forwarded-For is read from the right, skipping
+// trusted proxies: each proxy appends the address it saw, so entries further to
+// the left can be forged by the client. X-Real-IP is a fallback for proxies that
+// do not set X-Forwarded-For.
 func getClientIP(r *http.Request, trustedCIDRs []*net.IPNet) string {
-	// First check if RemoteAddr is from a trusted proxy
-	if len(trustedCIDRs) > 0 && isIPInCIDRs(r.RemoteAddr, trustedCIDRs) {
-		// Trust X-Real-IP header if set (single-proxy setup)
-		if realIP := r.Header.Get("X-Real-IP"); realIP != "" {
-			return realIP
+	if !isIPInCIDRs(r.RemoteAddr, trustedCIDRs) {
+		return r.RemoteAddr
+	}
+
+	clientIP := ""
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for i := len(hops) - 1; i >= 0; i-- {
+		hop := strings.TrimSpace(hops[i])
+		if net.ParseIP(hop) == nil {
+			break
 		}
-		// Trust X-Forwarded-For header (multi-hop proxy chains)
-		// Format: X-Forwarded-For: client, proxy1, proxy2
-		// We want the leftmost (original client) IP
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			ips := strings.Split(xff, ",")
-			if len(ips) > 0 {
-				clientIP := strings.TrimSpace(ips[0])
-				if clientIP != "" {
-					return clientIP
-				}
-			}
+		clientIP = hop
+		if !isIPInCIDRs(hop, trustedCIDRs) {
+			break
 		}
 	}
+	if clientIP != "" {
+		return clientIP
+	}
+
+	if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(realIP) != nil {
+		return realIP
+	}
 	return r.RemoteAddr
+}
+
+// ClientIP is middleware that sets r.RemoteAddr to the real client address when
+// the request came through one of the trusted proxies.
+func ClientIP(trustedProxies []string) func(http.Handler) http.Handler {
+	trustedCIDRs := parseTrustedCIDRs(trustedProxies)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if ip := getClientIP(r, trustedCIDRs); ip != r.RemoteAddr {
+				r.RemoteAddr = net.JoinHostPort(ip, "0") // Keep the host:port format
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// newRateLimiter allows 5 requests per 15 minutes for each client IP and path.
+// It relies on the ClientIP middleware instead of reading headers by itself.
+func newRateLimiter() func(http.Handler) http.Handler {
+	const requests = 5
+	const window = 15 * time.Minute
+
+	lmt := tollbooth.NewLimiter(requests/window.Seconds(), &limiter.ExpirableOptions{
+		DefaultExpirationTTL: window,
+	})
+	lmt.SetBurst(requests)
+	lmt.SetIPLookups([]string{"RemoteAddr"})
+	lmt.SetMessage("Too many requests. Please try again later.")
+	return func(next http.Handler) http.Handler {
+		return tollbooth.LimitHandler(lmt, next)
+	}
+}
+
+// metricsHandler serves Prometheus metrics, refreshing those that are read from
+// the database rather than counted.
+func metricsHandler(db *gorm.DB) http.Handler {
+	handler := promhttp.Handler()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var users []models.User
+		if err := db.Select("id", "storage_used").Find(&users).Error; err != nil {
+			logger.Error("failed to read storage usage for metrics", "error", err)
+		} else {
+			metrics.StorageUsageBytes.Reset() // Drop deleted users
+			for _, user := range users {
+				metrics.RecordStorageUsage(strconv.FormatUint(uint64(user.ID), 10), user.StorageUsed)
+			}
+		}
+		if sqlDB, err := db.DB(); err == nil {
+			stats := sqlDB.Stats()
+			metrics.DatabaseConnectionsActive.Set(float64(stats.InUse))
+			metrics.DatabaseConnectionsIdle.Set(float64(stats.Idle))
+		}
+		handler.ServeHTTP(w, r)
+	})
 }
 
 // Setup configures HTTP routes and middleware on the provided chi.Router, wiring application handlers,
@@ -150,12 +214,9 @@ func Setup(r chi.Router, db *gorm.DB, cfg *config.Config, storageService storage
 	shareHandler := handlers.NewShareHandler(db, storageService)
 	folderShareHandler := handlers.NewFolderShareHandler(db, storageService, sessionManager)
 
-	// Create rate limiter for auth endpoints
-	// Allow 5 login/register attempts per 15 minutes per IP
-	authRateLimiter := tollbooth.NewLimiter(5.0/15.0, &limiter.ExpirableOptions{
-		DefaultExpirationTTL: 15 * time.Minute,
-	})
-	authRateLimiter.SetMessage("Too many requests. Please try again later.")
+	// Rate limits for endpoints that check a password
+	authRateLimit := newRateLimiter()
+	shareRateLimit := newRateLimiter()
 
 	// CSRF protection (only if enabled in config)
 	var csrfMiddleware func(http.Handler) http.Handler
@@ -182,17 +243,17 @@ func Setup(r chi.Router, db *gorm.DB, cfg *config.Config, storageService storage
 	}
 
 	r.Get("/health", healthHandler.Health)
-	r.Handle("/metrics", promhttp.Handler())
+	r.Handle("/metrics", metricsHandler(db))
 
 	// Public share link access — no authentication required
 	r.Get("/s/{token}", shareHandler.AccessShareLink)
-	r.Post("/s/{token}", shareHandler.VerifySharePassword)
+	r.With(shareRateLimit).Post("/s/{token}", shareHandler.VerifySharePassword)
 
 	// Public folder share access — session needed for password-protected unlock flow
 	r.Group(func(r chi.Router) {
 		r.Use(sessionManager.LoadAndSave)
 		r.Get("/f/{token}", folderShareHandler.AccessFolderShareLink)
-		r.Post("/f/{token}", folderShareHandler.VerifyFolderSharePassword)
+		r.With(shareRateLimit).Post("/f/{token}", folderShareHandler.VerifyFolderSharePassword)
 		r.Get("/f/{token}/files/{id}", folderShareHandler.DownloadSharedFolderFile)
 	})
 
@@ -213,9 +274,7 @@ func Setup(r chi.Router, db *gorm.DB, cfg *config.Config, storageService storage
 	// Rate-limited auth endpoints
 	r.Group(func(r chi.Router) {
 		r.Use(sessionManager.LoadAndSave)
-		r.Use(func(next http.Handler) http.Handler {
-			return tollbooth.LimitHandler(authRateLimiter, next)
-		})
+		r.Use(authRateLimit)
 		r.Post("/register", authHandler.Register)
 		r.Post("/login", authHandler.Login)
 	})
@@ -270,9 +329,7 @@ func Setup(r chi.Router, db *gorm.DB, cfg *config.Config, storageService storage
 	r.Group(func(r chi.Router) {
 		r.Use(sessionManager.LoadAndSave)
 		r.Use(auth.RequireAuth(db, sessionManager))
-		r.Use(func(next http.Handler) http.Handler {
-			return tollbooth.LimitHandler(authRateLimiter, next)
-		})
+		r.Use(authRateLimit)
 		r.Use(csrfMiddleware)
 		r.Post("/settings/change-password", authHandler.ChangePassword)
 	})

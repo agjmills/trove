@@ -47,6 +47,15 @@ Available tags are listed on the [GitHub releases page](https://github.com/agjmi
 - **Back up your storage path** (`STORAGE_PATH`) if using the disk backend.
 - Check the [changelog](https://github.com/agjmills/trove/blob/main/CHANGELOG.md) for any breaking changes or new required environment variables.
 
+## Upgrading from v0.11
+
+- **Set `TRUSTED_PROXY_CIDRS` if you use a reverse proxy.** Trove no longer trusts forwarding headers from unknown addresses. Without this setting, all clients share one login rate limit.
+- `MAX_UPLOAD_SIZE` now also applies to large (chunked) uploads.
+- Storage usage is recalculated on startup, so some users may see a lower figure than before.
+- Users that were deleted earlier are now removed from the database completely, together with any video files left behind.
+- The metrics label `path` now contains the route, such as `/files/{id}`. Update dashboards that filter on exact paths.
+- SQLite databases now use WAL mode, which adds `-wal` and `-shm` files next to the database. Keep the database on a local disk, not a network share, and include these files in backups.
+
 ## Upgrading to v0.11 (video transcoding)
 
 v0.11 adds automatic video transcoding. The web app enqueues jobs for new

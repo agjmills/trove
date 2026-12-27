@@ -9,7 +9,8 @@ docker run --rm \
   -w /work \
   debian:bookworm-slim \
   sh -c "apt-get update && apt-get install -y curl && \
-         curl -sLO https://github.com/tailwindlabs/tailwindcss/releases/latest/download/tailwindcss-linux-x64 && \
+         curl -fsSLO https://github.com/tailwindlabs/tailwindcss/releases/download/v4.3.5/tailwindcss-linux-x64 && \
+         echo 'e47695cee3f0d90623a91f3939b08bdee610eb5ad99340adff9d4145b284d6cc  tailwindcss-linux-x64' | sha256sum -c - && \
          chmod +x tailwindcss-linux-x64 && \
          ./tailwindcss-linux-x64 -i ./web/static/css/input.css -o ./web/static/css/style.css --minify && \
          rm tailwindcss-linux-x64"

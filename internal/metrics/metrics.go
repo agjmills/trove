@@ -89,15 +89,6 @@ var (
 			Help: "Current number of idle database connections",
 		},
 	)
-
-	DatabaseQueryDuration = promauto.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Name:    "trove_database_query_duration_seconds",
-			Help:    "Database query duration in seconds",
-			Buckets: prometheus.DefBuckets,
-		},
-		[]string{"operation"},
-	)
 )
 
 // RecordHTTPRequest records metrics for an HTTP request

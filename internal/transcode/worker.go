@@ -283,14 +283,20 @@ func (w *Worker) storeVariant(ctx context.Context, job *models.TranscodeJob, fil
 // original object (DecisionSkip) so usage isn't double-counted.
 func (w *Worker) finish(job *models.TranscodeJob, file models.File, variantPath string, variantSize int64, variantMime string) error {
 	return w.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&models.File{}).Where("id = ?", file.ID).Updates(map[string]interface{}{
+		result := tx.Model(&models.File{}).Where("id = ?", file.ID).Updates(map[string]interface{}{
 			"video_variant_path": variantPath,
 			"video_variant_size": variantSize,
 			"video_variant_mime": variantMime,
 			"transcode_status":   StatusCompleted,
 			"transcode_error":    "",
-		}).Error; err != nil {
-			return fmt.Errorf("failed to update file record: %w", err)
+		})
+		if result.Error != nil {
+			return fmt.Errorf("failed to update file record: %w", result.Error)
+		}
+		if result.RowsAffected == 0 {
+			// Failing makes the caller remove the variant. The retry then finds
+			// the file gone and discards the job.
+			return fmt.Errorf("file %d was deleted during transcoding", file.ID)
 		}
 
 		if variantPath != file.StoragePath {

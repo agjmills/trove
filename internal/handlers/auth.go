@@ -13,6 +13,7 @@ import (
 	"github.com/agjmills/trove/internal/config"
 	"github.com/agjmills/trove/internal/database/models"
 	"github.com/agjmills/trove/internal/flash"
+	"github.com/agjmills/trove/internal/metrics"
 )
 
 // isJSONRequest checks if the request expects JSON format.
@@ -84,6 +85,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 
 	var existing models.User
 	if err := h.db.Where("username = ? OR email = ?", req.Username, req.Email).First(&existing).Error; err == nil {
+		metrics.RecordRegistration(false)
 		http.Error(w, "Username or email already exists", http.StatusConflict)
 		return
 	}
@@ -114,17 +116,17 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		return tx.Create(&user).Error
 	}, &sql.TxOptions{Isolation: sql.LevelSerializable})
 	if err != nil {
+		metrics.RecordRegistration(false)
 		http.Error(w, "Failed to create user", http.StatusInternalServerError)
 		return
 	}
 
 	// Create session using scs
-	err = h.sessionManager.RenewToken(r.Context())
-	if err != nil {
+	if err := auth.StartSession(r.Context(), h.sessionManager, &user); err != nil {
 		http.Error(w, "Failed to create session", http.StatusInternalServerError)
 		return
 	}
-	h.sessionManager.Put(r.Context(), "user_id", int(user.ID))
+	metrics.RecordRegistration(true)
 
 	if isJSON {
 		w.WriteHeader(http.StatusCreated)
@@ -154,6 +156,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 
 	var user models.User
 	if err := h.db.Where("username = ?", req.Username).First(&user).Error; err != nil {
+		metrics.RecordLogin(false)
 		if isJSON {
 			http.Error(w, "Invalid credentials", http.StatusUnauthorized)
 		} else {
@@ -161,6 +164,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 				"Title":              "Login",
 				"Error":              "Invalid credentials",
 				"EnableRegistration": h.cfg.EnableRegistration,
+				"OIDCEnabled":        h.cfg.OIDCEnabled,
 			}); err != nil {
 				http.Error(w, "Internal server error", http.StatusInternalServerError)
 			}
@@ -169,6 +173,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !auth.VerifyPassword(user.PasswordHash, req.Password) {
+		metrics.RecordLogin(false)
 		if isJSON {
 			http.Error(w, "Invalid credentials", http.StatusUnauthorized)
 		} else {
@@ -176,6 +181,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 				"Title":              "Login",
 				"Error":              "Invalid credentials",
 				"EnableRegistration": h.cfg.EnableRegistration,
+				"OIDCEnabled":        h.cfg.OIDCEnabled,
 			}); err != nil {
 				http.Error(w, "Internal server error", http.StatusInternalServerError)
 			}
@@ -184,12 +190,11 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Create session using scs
-	err := h.sessionManager.RenewToken(r.Context())
-	if err != nil {
+	if err := auth.StartSession(r.Context(), h.sessionManager, &user); err != nil {
 		http.Error(w, "Failed to create session", http.StatusInternalServerError)
 		return
 	}
-	h.sessionManager.Put(r.Context(), "user_id", int(user.ID))
+	metrics.RecordLogin(true)
 
 	if isJSON {
 		w.WriteHeader(http.StatusOK)
@@ -420,9 +425,19 @@ func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Update password in database
-	if err := h.db.Model(&dbUser).Update("password_hash", newPasswordHash).Error; err != nil {
+	// Update the password and invalidate every existing session, then log this
+	// one back in so only the user's other sessions are signed out.
+	sessionVersion := dbUser.SessionVersion + 1
+	if err := h.db.Model(&dbUser).Updates(map[string]any{
+		"password_hash":   newPasswordHash,
+		"session_version": sessionVersion,
+	}).Error; err != nil {
 		http.Error(w, "Failed to update password", http.StatusInternalServerError)
+		return
+	}
+	dbUser.SessionVersion = sessionVersion
+	if err := auth.StartSession(r.Context(), h.sessionManager, &dbUser); err != nil {
+		http.Error(w, "Password changed, but your session could not be renewed. Please log in again.", http.StatusInternalServerError)
 		return
 	}
 

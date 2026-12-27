@@ -103,7 +103,7 @@ docker compose up -d
 
 ## Manual installation
 
-**Prerequisites:** Go 1.21+, Node.js, PostgreSQL 15+ or SQLite
+**Prerequisites:** Go 1.27+, Node.js, PostgreSQL 15+ or SQLite
 
 ```bash
 git clone https://github.com/agjmills/trove.git
@@ -140,7 +140,7 @@ Trove is designed to run behind a reverse proxy. In `ENV=production`, session co
 
 ### Trusted proxy configuration
 
-Set `TRUSTED_PROXY_CIDRS` to your proxy's network subnet. This allows Trove to trust the `X-Forwarded-Proto: https` header from your proxy so CSRF protection and secure cookies work correctly.
+Set `TRUSTED_PROXY_CIDRS` to your proxy's network subnet. Trove then uses the `X-Forwarded-For` header (or `X-Real-IP` if that is missing) from your proxy to identify clients for rate limiting and logs. The header is ignored from any other address, because clients can forge it.
 
 ```bash
 # Find your Docker network subnet
@@ -153,7 +153,7 @@ TRUSTED_PROXY_CIDRS=172.18.0.0/16
 TRUSTED_PROXY_CIDRS=172.17.0.0/16,172.18.0.0/16
 ```
 
-Without this, logging in under `ENV=production` will silently fail — the session cookie is set as `Secure` but the connection isn't recognised as HTTPS.
+Without this, every visitor appears to come from the proxy and shares a single login rate limit (5 attempts per 15 minutes), so one person's failed logins can lock everyone out.
 
 ### Caddy
 

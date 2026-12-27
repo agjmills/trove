@@ -17,6 +17,7 @@ import (
 
 	"github.com/agjmills/trove/internal/auth"
 	"github.com/agjmills/trove/internal/database/models"
+	"github.com/agjmills/trove/internal/storage"
 )
 
 // readableStorage wraps mockStorage and returns a readable body for Open.
@@ -27,6 +28,10 @@ type readableStorage struct {
 
 func (s *readableStorage) Open(ctx context.Context, path string) (io.ReadCloser, error) {
 	return io.NopCloser(strings.NewReader(s.content)), nil
+}
+
+func (s *readableStorage) Stat(ctx context.Context, path string) (storage.FileInfo, error) {
+	return storage.FileInfo{Path: path, Size: int64(len(s.content))}, nil
 }
 
 func setupShareTest(t *testing.T) (*ShareHandler, *gorm.DB, *models.User) {

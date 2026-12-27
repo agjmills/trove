@@ -43,7 +43,7 @@ type Config struct {
 	EnableFileDeduplication bool
 
 	// Deleted items configuration
-	DeletedRetentionDays      int // Default number of days to retain deleted files (0 = permanent delete immediately)
+	DeletedRetentionDays      int // Default number of days to retain deleted files (0 = keep until manually removed)
 	DeletedCleanupIntervalMin int // Interval in minutes between deleted items cleanup runs
 
 	// Chunked upload configuration
@@ -66,8 +66,9 @@ type Config struct {
 	TranscodeStaleJobAge  time.Duration // Age after which "processing" jobs are considered stale and re-queued
 
 	// TrustedProxyCIDRs is a list of CIDR ranges (e.g., "127.0.0.1/32", "10.0.0.0/8")
-	// from which X-Forwarded-Proto headers will be trusted for CSRF origin validation.
-	// If empty, X-Forwarded-Proto is never trusted and r.TLS is used to detect HTTPS.
+	// whose X-Forwarded-For / X-Real-IP headers are trusted to identify the client.
+	// The client IP is used for rate limiting and request logs. If empty, those
+	// headers are ignored and the connection's own address is used.
 	TrustedProxyCIDRs []string
 
 	// CORSAllowedOrigins is a list of allowed origins for CORS requests (e.g., SSE endpoints).

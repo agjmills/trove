@@ -68,7 +68,7 @@ func newRouteTestApp(t *testing.T) *routeTestApp {
 		t.Fatalf("Failed to open test database: %v", err)
 	}
 
-	err = db.AutoMigrate(&models.User{}, &models.File{}, &models.Folder{})
+	err = db.AutoMigrate(&models.User{}, &models.File{}, &models.Folder{}, &models.UploadSession{}, &models.TranscodeJob{}, &models.ShareLink{}, &models.FolderShareLink{})
 	if err != nil {
 		t.Fatalf("Failed to migrate database: %v", err)
 	}
@@ -533,8 +533,7 @@ func TestNotFoundHandler(t *testing.T) {
 func TestRateLimiting(t *testing.T) {
 	app := newRouteTestApp(t)
 
-	// Make many rapid login attempts
-	// Note: Rate limiting may be configured per IP, so we use the same RemoteAddr
+	// 5 attempts are allowed per 15 minutes, whatever headers the client sends
 	for i := 0; i < 10; i++ {
 		form := url.Values{}
 		form.Set("username", "attacker")
@@ -543,21 +542,15 @@ func TestRateLimiting(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req.RemoteAddr = "192.168.1.100:12345"
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i))
 
 		w := httptest.NewRecorder()
 		app.router.ServeHTTP(w, req)
 
-		// After several attempts, we should get rate limited
-		// The exact number depends on configuration (5 per 15 min)
-		if w.Code == http.StatusTooManyRequests {
-			// Rate limiting is working
-			return
+		if limited := w.Code == http.StatusTooManyRequests; limited != (i >= 5) {
+			t.Errorf("attempt %d: status %d, rate limited = %v", i+1, w.Code, limited)
 		}
 	}
-
-	// Note: In tests, the rate limiter might not trigger due to test speed
-	// or configuration. This test verifies the route handles requests.
-	t.Log("Note: Rate limiting may not trigger in fast tests")
 }
 
 // TestCSRFProtection tests CSRF protection when enabled
@@ -567,7 +560,7 @@ func TestCSRFProtection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to open test database: %v", err)
 	}
-	if err := db.AutoMigrate(&models.User{}, &models.File{}, &models.Folder{}); err != nil {
+	if err := db.AutoMigrate(&models.User{}, &models.File{}, &models.Folder{}, &models.UploadSession{}, &models.TranscodeJob{}, &models.ShareLink{}, &models.FolderShareLink{}); err != nil {
 		t.Fatalf("Failed to migrate database: %v", err)
 	}
 

@@ -40,7 +40,7 @@ func newDeletedTestApp(t *testing.T) *deletedTestApp {
 		t.Fatalf("Failed to open test database: %v", err)
 	}
 
-	err = db.AutoMigrate(&models.User{}, &models.File{}, &models.Folder{})
+	err = db.AutoMigrate(&models.User{}, &models.File{}, &models.Folder{}, &models.UploadSession{}, &models.TranscodeJob{}, &models.ShareLink{}, &models.FolderShareLink{})
 	if err != nil {
 		t.Fatalf("Failed to migrate database: %v", err)
 	}
@@ -551,6 +551,10 @@ func TestPermanentlyDeleteFolderIntegration(t *testing.T) {
 		// Soft delete
 		app.softDeleteFolder(t, folder)
 		app.softDeleteFile(t, file)
+		// Deleting a folder stamps its contents with the same time
+		if err := app.db.Model(file).Update("trashed_at", folder.SoftDeletedAt).Error; err != nil {
+			t.Fatalf("Failed to set deletion time: %v", err)
+		}
 
 		req := app.authenticatedRequest(t, http.MethodPost, fmt.Sprintf("/deleted/folders/%d/delete", folder.ID), user)
 

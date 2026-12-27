@@ -7,6 +7,8 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -19,13 +21,12 @@ import (
 	"github.com/agjmills/trove/internal/transcode"
 )
 
-// The transcoder worker polls the transcode_jobs table, claims jobs one at a
-// time, and converts video uploads into web-optimized H.264/AAC MP4 variants
+// The transcoder worker polls the transcode_jobs table, claims jobs, and converts video uploads into web-optimized H.264/AAC MP4 variants
 // (max 720p, faststart). Originals are retained for downloads.
 //
 // Usage:
 //
-//	trove-transcoder            # run the worker (one job at a time)
+//	trove-transcoder            # run the worker (TRANSCODE_WORKERS jobs at a time)
 //	trove-transcoder -backfill  # enqueue jobs for existing videos, then exit
 //	trove-transcoder -once      # process the queue until empty, then exit
 var (
@@ -97,8 +98,20 @@ func main() {
 		"preset", cfg.TranscodePreset,
 	)
 
-	if err := worker.Run(ctx, *once); err != nil {
-		logger.Error("transcoder worker stopped with error", "error", err)
+	var wg sync.WaitGroup
+	var failed atomic.Bool
+	for range cfg.TranscodeWorkers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := worker.Run(ctx, *once); err != nil {
+				logger.Error("transcoder worker stopped with error", "error", err)
+				failed.Store(true)
+			}
+		}()
+	}
+	wg.Wait()
+	if failed.Load() {
 		os.Exit(1)
 	}
 	logger.Info("transcoder worker stopped")
