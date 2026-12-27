@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 	"github.com/agjmills/trove/internal/config"
 	"github.com/agjmills/trove/internal/database/models"
 	"github.com/agjmills/trove/internal/logger"
+	"github.com/agjmills/trove/internal/metrics"
 	"github.com/agjmills/trove/internal/storage"
 	"github.com/agjmills/trove/internal/transcode"
 )
@@ -117,6 +119,7 @@ func (h *UploadHandler) InitUpload(w http.ResponseWriter, r *http.Request) {
 	userID := user.ID
 
 	var req InitUploadRequest
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		logger.Error("failed to decode init upload request", "error", err)
 		http.Error(w, "Invalid request", http.StatusBadRequest)
@@ -126,6 +129,21 @@ func (h *UploadHandler) InitUpload(w http.ResponseWriter, r *http.Request) {
 	// Validate request
 	if req.Filename == "" || req.TotalSize <= 0 || req.ChunkSize <= 0 || req.TotalChunks <= 0 {
 		http.Error(w, "Invalid upload parameters", http.StatusBadRequest)
+		return
+	}
+
+	if req.TotalSize > h.cfg.MaxUploadSize {
+		http.Error(w, fmt.Sprintf("File too large (max %d MB)", h.cfg.MaxUploadSize/(1024*1024)), http.StatusRequestEntityTooLarge)
+		return
+	}
+	// Written to avoid overflow with a huge chunk size
+	if int64(req.TotalChunks) != (req.TotalSize-1)/req.ChunkSize+1 {
+		http.Error(w, "Chunk count does not match the file size", http.StatusBadRequest)
+		return
+	}
+	req.Filename = filepath.Base(req.Filename)
+	if len(req.Filename) > 255 {
+		http.Error(w, "File name too long", http.StatusBadRequest)
 		return
 	}
 
@@ -278,21 +296,39 @@ func (h *UploadHandler) UploadChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Save chunk to temp file first (before acquiring lock)
+	// Save the chunk under a temporary name first, so that a failed or concurrent
+	// retry never damages a chunk that was already received.
 	chunkPath := filepath.Join(session.TempDir, fmt.Sprintf("chunk_%d", chunkNum))
-	chunkFile, err := os.Create(chunkPath)
+	chunkFile, err := os.CreateTemp(session.TempDir, "incoming-*")
 	if err != nil {
 		logger.Error("failed to create chunk file", "error", err, "path", chunkPath)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
-	defer chunkFile.Close() //nolint:errcheck
+	defer os.Remove(chunkFile.Name()) //nolint:errcheck // already renamed on success
 
-	written, err := io.Copy(chunkFile, r.Body)
+	expectedSize := min(session.ChunkSize, session.TotalSize-int64(chunkNum)*session.ChunkSize)
+	written, err := io.Copy(chunkFile, http.MaxBytesReader(w, r.Body, expectedSize))
+	if closeErr := chunkFile.Close(); err == nil {
+		err = closeErr
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		http.Error(w, "Chunk is larger than declared", http.StatusRequestEntityTooLarge)
+		return
+	}
 	if err != nil {
 		logger.Error("failed to write chunk", "error", err)
-		_ = os.Remove(chunkPath)
 		http.Error(w, "Failed to save chunk", http.StatusInternalServerError)
+		return
+	}
+	if written != expectedSize {
+		http.Error(w, fmt.Sprintf("Incomplete chunk: expected %d bytes, got %d", expectedSize, written), http.StatusBadRequest)
+		return
+	}
+	if err := os.Rename(chunkFile.Name(), chunkPath); err != nil {
+		logger.Error("failed to save chunk", "error", err, "path", chunkPath)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 
@@ -342,7 +378,6 @@ func (h *UploadHandler) UploadChunk(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		logger.Error("failed to update upload session", "error", err)
-		_ = os.Remove(chunkPath)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -412,6 +447,31 @@ func (h *UploadHandler) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Claim the session, so that a repeated request cannot store the file twice.
+	claim := h.db.Model(&models.UploadSession{}).
+		Where("id = ? AND status = ? AND expires_at > ?", uploadID, "active", time.Now()).
+		Update("status", "completing")
+	if claim.Error != nil {
+		logger.Error("failed to claim upload session", "error", claim.Error, "upload_id", uploadID)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	if claim.RowsAffected == 0 {
+		http.Error(w, "Upload session is not active", http.StatusConflict)
+		return
+	}
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		// Allow the client to try again
+		if err := h.db.Model(&models.UploadSession{}).Where("id = ? AND status = ?", uploadID, "completing").
+			Update("status", "active").Error; err != nil {
+			logger.Error("failed to reactivate upload session", "error", err, "upload_id", uploadID)
+		}
+	}()
+
 	// Create final file by assembling chunks
 	finalPath := filepath.Join(session.TempDir, "complete")
 	finalFile, err := os.Create(finalPath)
@@ -473,79 +533,93 @@ func (h *UploadHandler) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Upload to storage backend first to get the generated path
-	// Reset file pointer before saving to storage
-	if _, err := finalFile.Seek(0, 0); err != nil {
-		logger.Error("failed to seek to beginning of file",
-			"error", err,
-			"upload_id", uploadID,
-			"filename", session.Filename,
-		)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-	saveResult, err := h.storage.Save(r.Context(), finalFile, storage.SaveOptions{
-		OriginalFilename: session.Filename,
-		ContentType:      session.MimeType,
-	})
-	if err != nil {
-		logger.Error("failed to upload to storage", "error", err)
-		http.Error(w, "Failed to upload file", http.StatusInternalServerError)
-		return
-	}
-
-	// Create file record with storage-generated path
-	// Create directly with "completed" status to avoid inconsistency window
 	file := models.File{
 		UserID:           userID,
-		StoragePath:      saveResult.Path,
 		LogicalPath:      session.LogicalPath,
-		Filename:         session.Filename,
 		OriginalFilename: session.Filename,
-		FileSize:         saveResult.Size,
+		FileSize:         session.TotalSize,
 		MimeType:         session.MimeType,
 		Hash:             calculatedHash,
 		UploadStatus:     "completed",
 		Tags:             session.Tags,
 	}
 
-	// Use a transaction to atomically create file record and update storage_used
-	// This prevents quota drift if one operation succeeds and the other fails
+	// createRecord adds the file record and its quota usage, or neither
+	createRecord := func(tx *gorm.DB) error {
+		if err := reserveQuota(tx, userID, file.FileSize); err != nil {
+			return err
+		}
+		name, err := getUniqueFilename(tx, userID, file.LogicalPath, session.Filename)
+		if err != nil {
+			return err
+		}
+		file.Filename = name
+		return tx.Create(&file).Error
+	}
+
+	// Reuse the stored copy if the user already has this content
+	deduplicated := false
 	txErr := h.db.Transaction(func(tx *gorm.DB) error {
-		// Create the file record
-		if err := tx.Create(&file).Error; err != nil {
-			return fmt.Errorf("failed to create file record: %w", err)
+		if err := lockUser(tx, userID); err != nil {
+			return err
 		}
-
-		// Update user storage usage atomically within the same transaction
-		if err := tx.Model(&models.User{}).Where("id = ?", userID).
-			UpdateColumn("storage_used", gorm.Expr("storage_used + ?", session.TotalSize)).Error; err != nil {
-			return fmt.Errorf("failed to update user storage usage: %w", err)
+		existing, err := findDuplicate(tx, h.cfg, userID, calculatedHash, 0)
+		if err != nil || existing == nil {
+			return err
 		}
-
-		return nil
+		deduplicated = true
+		file.StoragePath = existing.StoragePath
+		if existing.VideoVariantPath != "" && existing.TranscodeStatus == transcode.StatusCompleted {
+			file.VideoVariantPath = existing.VideoVariantPath
+			file.VideoVariantSize = existing.VideoVariantSize
+			file.VideoVariantMime = existing.VideoVariantMime
+			file.TranscodeStatus = existing.TranscodeStatus
+		}
+		return createRecord(tx)
 	})
 
+	if txErr == nil && !deduplicated {
+		if _, err := finalFile.Seek(0, io.SeekStart); err != nil {
+			logger.Error("failed to seek to beginning of file",
+				"error", err,
+				"upload_id", uploadID,
+				"filename", session.Filename,
+			)
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		}
+		saveResult, err := h.storage.Save(r.Context(), finalFile, storage.SaveOptions{
+			OriginalFilename: session.Filename,
+			ContentType:      session.MimeType,
+		})
+		if err != nil {
+			logger.Error("failed to upload to storage", "error", err)
+			http.Error(w, "Failed to upload file", http.StatusInternalServerError)
+			return
+		}
+		file.StoragePath = saveResult.Path
+
+		if txErr = h.db.Transaction(createRecord); txErr != nil {
+			// Use a background context so the delete finishes even if the user disconnects
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := h.storage.Delete(cleanupCtx, saveResult.Path); err != nil {
+				logger.Error("failed to delete orphaned file after transaction failure", "error", err, "path", saveResult.Path)
+			}
+		}
+	}
+
+	if errors.Is(txErr, errQuotaExceeded) {
+		http.Error(w, "Storage quota exceeded", http.StatusInsufficientStorage)
+		return
+	}
 	if txErr != nil {
 		logger.Error("failed to complete upload transaction", "error", txErr, "user_id", userID, "filename", session.Filename)
-
-		// Use a background context so the delete finishes even if the user disconnects
-		// 10 seconds is usually plenty for a storage deletion
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-
-		if err := h.storage.Delete(cleanupCtx, saveResult.Path); err != nil {
-			logger.Error("failed to delete orphaned file after transaction failure", "error", err, "path", saveResult.Path)
-		}
-		// Clean up temp directory
-		go func() {
-			if err := os.RemoveAll(session.TempDir); err != nil {
-				logger.Error("failed to clean up temp directory", "error", err, "dir", session.TempDir)
-			}
-		}()
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
+	completed = true
+	metrics.RecordFileUpload(strconv.FormatUint(uint64(userID), 10))
 
 	// Enqueue a transcode job for videos so they can be streamed in the browser.
 	if h.cfg.TranscodeEnabled && transcode.IsVideoFile(file.MimeType, file.Filename) {
@@ -557,7 +631,9 @@ func (h *UploadHandler) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Mark session as completed
-	h.db.Model(&session).Update("status", "completed")
+	if err := h.db.Model(&session).Update("status", "completed").Error; err != nil {
+		logger.Error("failed to mark upload session as completed", "error", err, "upload_id", uploadID)
+	}
 
 	// Clean up temp directory
 	go func() {
@@ -609,16 +685,18 @@ func (h *UploadHandler) CancelUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Mark as canceled
-	if err := h.db.Model(&session).Update("status", "canceled").Error; err != nil {
-		logger.Error("failed to update session status", "error", err, "upload_id", uploadID)
-		// Attempt cleanup asynchronously even on failure, but return error to client
-		go func() {
-			if err := os.RemoveAll(session.TempDir); err != nil {
-				logger.Error("failed to clean up temp directory", "error", err, "dir", session.TempDir)
-			}
-		}()
+	// Mark as canceled. A file that is being finalized needs its chunks, so that
+	// can no longer be canceled.
+	result := h.db.Model(&models.UploadSession{}).
+		Where("id = ? AND status <> ?", uploadID, "completing").
+		Update("status", "canceled")
+	if result.Error != nil {
+		logger.Error("failed to update session status", "error", result.Error, "upload_id", uploadID)
 		http.Error(w, "Failed to cancel upload", http.StatusInternalServerError)
+		return
+	}
+	if result.RowsAffected == 0 {
+		http.Error(w, "Upload is already being completed", http.StatusConflict)
 		return
 	}
 
@@ -683,7 +761,7 @@ func (h *UploadHandler) CleanupExpiredSessions() error {
 	var expiredSessions []models.UploadSession
 
 	// Find sessions that are expired or have been inactive for too long
-	err := h.db.Where("status = ? AND expires_at < ?", "active", time.Now()).
+	err := h.db.Where("status IN ? AND expires_at < ?", []string{"active", "completing"}, time.Now()).
 		Find(&expiredSessions).Error
 	if err != nil {
 		return fmt.Errorf("failed to query expired sessions: %w", err)

@@ -17,6 +17,7 @@ services:
       postgres:
         condition: service_healthy
     restart: unless-stopped
+    stop_grace_period: 1m # Lets active transfers finish
     networks:
       - trove-network
 

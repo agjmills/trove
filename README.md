@@ -32,7 +32,7 @@
 - 🔒 Secure by default (CSRF protection, bcrypt, rate limiting)
 - 🔗 File sharing links with optional expiry, use limits, and password protection
 - 📂 Folder sharing links with the same controls
-- 🔍 Full-text file search with tag support
+- 🔍 File search by name, folder and tag
 - 🔑 OIDC/SSO support (Authentik, Authelia, Keycloak, etc.)
 - 🎬 Automatic video transcoding (H.264/AAC MP4, max 720p) with in-browser streaming
 - 🐳 Easy Docker deployment with multi-arch support
@@ -51,7 +51,7 @@ Trove is for people who want straightforward self-hosted file storage without th
 | **Tech stack** | Go + SQLite/Postgres | PHP + MySQL | Python + MySQL |
 | **OIDC/SSO** | ✅ | ✅ (app) | ✅ (Pro) |
 | **File & folder sharing** | ✅ expiry, limits, password | ✅ | ✅ |
-| **Full-text search** | ✅ with tags | ✅ (plugin) | ✅ |
+| **Full-text search** | Names, folders and tags only | ✅ (plugin) | ✅ |
 | **WebDAV** | Planned | ✅ | ✅ |
 | **Focus** | File storage only | Full office suite | File sync + sharing |
 
@@ -298,7 +298,7 @@ SESSION_SECRET=change-in-production    # openssl rand -base64 32
 CSRF_ENABLED=true
 
 # Reverse proxy — set to your proxy's Docker network CIDR
-# Production mode requires this when running behind a proxy
+# Needed behind a proxy: otherwise all clients share one login rate limit
 # Find it with: docker network inspect <network_name> | grep Subnet
 TRUSTED_PROXY_CIDRS=172.18.0.0/16
 ```
@@ -332,11 +332,12 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, architecture notes, and 
 `GET /metrics` - Prometheus-compatible metrics endpoint
 
 Available metrics:
-- `trove_http_requests_total` - HTTP request counters by method, path, status
+- `trove_http_requests_total` - HTTP request counters by method, route, status class
 - `trove_http_request_duration_seconds` - Request latency histograms
 - `trove_http_requests_in_flight` - Current concurrent requests
 - `trove_storage_usage_bytes` - Per-user storage consumption
 - `trove_files_total` - File upload counters
+- `trove_files_deleted_total` - Permanent deletion counters
 - `trove_login_attempts_total` - Authentication metrics
 
 **Security Note:** The metrics endpoint is unauthenticated. Restrict access in production.
@@ -371,7 +372,7 @@ Development uses human-readable text format.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `GET` | `/search` | Search files by name, content, or tag |
+| `GET` | `/search` | Search files by name, folder, or tag |
 
 ### File Sharing
 

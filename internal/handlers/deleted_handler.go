@@ -17,6 +17,7 @@ import (
 	"github.com/agjmills/trove/internal/database/models"
 	"github.com/agjmills/trove/internal/flash"
 	"github.com/agjmills/trove/internal/logger"
+	"github.com/agjmills/trove/internal/metrics"
 	"github.com/agjmills/trove/internal/storage"
 )
 
@@ -166,54 +167,69 @@ func (h *DeletedHandler) runCleanup() {
 	}
 }
 
-// permanentlyDeleteFile removes a file from storage and database
+// permanentlyDeleteFile removes a file from the database and storage and frees
+// its quota. Stored objects are kept while other files still reference them.
 func (h *DeletedHandler) permanentlyDeleteFile(ctx context.Context, file *models.File) error {
-	storagePath := file.StoragePath
-	fileSize := file.FileSize
 	userID := file.UserID
-	variantPath := file.VideoVariantPath
-	variantSize := file.VideoVariantSize
+	var unreferenced []string
+	deleted := false
 
-	// Delete from database first
-	if err := h.db.Unscoped().Delete(file).Error; err != nil {
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		if err := lockUser(tx, userID); err != nil {
+			return err
+		}
+
+		// Reload: the transcoder may have added a variant in the meantime.
+		var current []models.File
+		if err := tx.Where("id = ?", file.ID).Limit(1).Find(&current).Error; err != nil {
+			return err
+		}
+		if len(current) == 0 {
+			return nil // Already deleted by a concurrent request.
+		}
+		storagePath, variantPath := current[0].StoragePath, current[0].VideoVariantPath
+
+		if err := tx.Unscoped().Delete(&current[0]).Error; err != nil {
+			return err
+		}
+		deleted = true
+		freed := current[0].FileSize
+
+		var refs int64
+		if err := tx.Model(&models.File{}).Where("user_id = ? AND storage_path = ?", userID, storagePath).
+			Count(&refs).Error; err != nil {
+			return err
+		}
+		if refs == 0 {
+			unreferenced = append(unreferenced, storagePath)
+		}
+
+		// The variant can be the original itself, which is handled above.
+		if variantPath != "" && variantPath != storagePath {
+			if err := tx.Model(&models.File{}).Where("video_variant_path = ?", variantPath).
+				Count(&refs).Error; err != nil {
+				return err
+			}
+			if refs == 0 {
+				unreferenced = append(unreferenced, variantPath)
+				freed += current[0].VideoVariantSize
+			}
+		}
+
+		return releaseQuota(tx, userID, freed)
+	})
+	if err != nil {
 		return fmt.Errorf("failed to delete file record: %w", err)
 	}
 
-	quotaDelta := int64(0)
-
-	// Check if any other File records reference this physical file (deduplication check)
-	var refCount int64
-	h.db.Model(&models.File{}).Where("user_id = ? AND storage_path = ?", userID, storagePath).Count(&refCount)
-
-	// Only delete from storage if no other references exist
-	if refCount == 0 {
-		if err := h.storage.Delete(ctx, storagePath); err != nil {
-			logger.Warn("Failed to delete file from storage", "path", storagePath, "error", err)
-		}
-		quotaDelta += fileSize
-	}
-
-	// Delete the video variant (if any) once no other records reference it.
-	// Skip when the variant shares the original's storage path (counted above).
-	if variantPath != "" && variantPath != storagePath {
-		var variantRefs int64
-		h.db.Model(&models.File{}).Where("video_variant_path = ?", variantPath).Count(&variantRefs)
-		if variantRefs == 0 {
-			if err := h.storage.Delete(ctx, variantPath); err != nil {
-				logger.Warn("Failed to delete video variant from storage", "path", variantPath, "error", err)
-			}
-			quotaDelta += variantSize
+	for _, path := range unreferenced {
+		if err := h.storage.Delete(ctx, path); err != nil {
+			logger.Warn("Failed to delete file from storage", "path", path, "error", err)
 		}
 	}
-
-	if quotaDelta > 0 {
-		// Update user storage quota
-		if err := h.db.Model(&models.User{}).Where("id = ?", userID).
-			UpdateColumn("storage_used", gorm.Expr("CASE WHEN storage_used >= ? THEN storage_used - ? ELSE 0 END", quotaDelta, quotaDelta)).Error; err != nil {
-			logger.Warn("Failed to update user storage", "user_id", userID, "error", err)
-		}
+	if deleted {
+		metrics.RecordFileDelete(strconv.FormatUint(uint64(userID), 10))
 	}
-
 	return nil
 }
 
@@ -446,6 +462,10 @@ func (h *DeletedHandler) RestoreFile(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/deleted", http.StatusSeeOther)
 }
 
+// sameDeletion matches a user's items that were deleted together with a folder,
+// given the user and folder IDs. DeleteFolder stamps them with the same time.
+const sameDeletion = "user_id = ? AND trashed_at = (SELECT trashed_at FROM folders WHERE id = ?)"
+
 // RestoreFolder restores a folder from deleted items
 func (h *DeletedHandler) RestoreFolder(w http.ResponseWriter, r *http.Request) {
 	user := auth.GetUser(r)
@@ -468,6 +488,7 @@ func (h *DeletedHandler) RestoreFolder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	trashPath := folder.FolderPath
 	originalPath := folder.OriginalFolderPath
 	if originalPath == "" {
 		flash.Error(w, "Cannot restore folder: original path unknown")
@@ -486,7 +507,29 @@ func (h *DeletedHandler) RestoreFolder(w http.ResponseWriter, r *http.Request) {
 
 	// Restore the folder and all its contents
 	err := h.db.Transaction(func(tx *gorm.DB) error {
-		// Restore the folder
+		fileCond, fileArgs := inFolder("logical_path", folder.FolderPath)
+		if err := tx.Model(&models.File{}).
+			Where(sameDeletion, user.ID, folder.ID).
+			Where(fileCond, fileArgs...).
+			Updates(map[string]interface{}{
+				"trashed_at":            nil,
+				"original_logical_path": "",
+			}).Error; err != nil {
+			return err
+		}
+
+		folderCond, folderArgs := underFolder("folder_path", folder.FolderPath)
+		if err := tx.Model(&models.Folder{}).
+			Where(sameDeletion, user.ID, folder.ID).
+			Where(folderCond, folderArgs...).
+			Updates(map[string]interface{}{
+				"trashed_at":           nil,
+				"original_folder_path": "",
+			}).Error; err != nil {
+			return err
+		}
+
+		// Last, because the conditions above read its timestamp.
 		if err := tx.Model(&folder).Updates(map[string]interface{}{
 			"folder_path":          originalPath,
 			"trashed_at":           nil,
@@ -495,39 +538,10 @@ func (h *DeletedHandler) RestoreFolder(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 
-		// Restore all files that were in this folder (using the deleted items path pattern)
-		trashFolderPath := folder.FolderPath
-		if err := tx.Model(&models.File{}).
-			Where("user_id = ? AND logical_path = ? AND trashed_at IS NOT NULL", user.ID, trashFolderPath).
-			Updates(map[string]interface{}{
-				"logical_path":          originalPath,
-				"trashed_at":            nil,
-				"original_logical_path": "",
-			}).Error; err != nil {
-			return err
-		}
-
-		// Restore all subfolders
-		escapedTrashPath := escapeSQLLike(trashFolderPath)
-		if err := tx.Model(&models.Folder{}).
-			Where("user_id = ? AND folder_path LIKE ? ESCAPE '\\' AND trashed_at IS NOT NULL", user.ID, escapedTrashPath+"/%").
-			Updates(map[string]interface{}{
-				"folder_path":          gorm.Expr("REPLACE(folder_path, ?, ?)", trashFolderPath, originalPath),
-				"trashed_at":           nil,
-				"original_folder_path": "",
-			}).Error; err != nil {
-			return err
-		}
-
-		// Restore all files in subfolders
-		if err := tx.Model(&models.File{}).
-			Where("user_id = ? AND logical_path LIKE ? ESCAPE '\\' AND trashed_at IS NOT NULL", user.ID, escapedTrashPath+"/%").
-			Updates(map[string]interface{}{
-				"logical_path":          gorm.Expr("REPLACE(logical_path, ?, ?)", trashFolderPath, originalPath),
-				"trashed_at":            nil,
-				"original_logical_path": "",
-			}).Error; err != nil {
-			return err
+		// Deleted items keep their path, so this only applies to folders
+		// deleted by versions that renamed them on deletion.
+		if trashPath != originalPath {
+			return moveFolderTree(tx, user.ID, trashPath, originalPath)
 		}
 
 		return nil
@@ -601,11 +615,12 @@ func (h *DeletedHandler) PermanentlyDeleteFolder(w http.ResponseWriter, r *http.
 	ctx := r.Context()
 	folderPath := folder.FolderPath
 
+	// Only remove what was deleted together with this folder. Another deleted
+	// folder can have the same path, and must keep its own contents.
 	// Find and delete all files in this folder and subfolders
 	var files []models.File
-	escapedFolderPath := escapeSQLLike(folderPath)
-	if err := h.db.Where("user_id = ? AND (logical_path = ? OR logical_path LIKE ? ESCAPE '\\') AND trashed_at IS NOT NULL",
-		user.ID, folderPath, escapedFolderPath+"/%").Find(&files).Error; err != nil {
+	fileCond, fileArgs := inFolder("logical_path", folderPath)
+	if err := h.db.Where(sameDeletion, user.ID, folder.ID).Where(fileCond, fileArgs...).Find(&files).Error; err != nil {
 		logger.Error("Failed to fetch files in folder", "folder_id", folderID, "error", err)
 		flash.Error(w, "Failed to permanently delete folder")
 		http.Redirect(w, r, "/deleted", http.StatusSeeOther)
@@ -619,8 +634,8 @@ func (h *DeletedHandler) PermanentlyDeleteFolder(w http.ResponseWriter, r *http.
 	}
 
 	// Delete all subfolders
-	if err := h.db.Unscoped().Where("user_id = ? AND folder_path LIKE ? ESCAPE '\\' AND trashed_at IS NOT NULL",
-		user.ID, escapedFolderPath+"/%").Delete(&models.Folder{}).Error; err != nil {
+	folderCond, folderArgs := underFolder("folder_path", folderPath)
+	if err := h.db.Unscoped().Where(sameDeletion, user.ID, folder.ID).Where(folderCond, folderArgs...).Delete(&models.Folder{}).Error; err != nil {
 		logger.Error("Failed to delete subfolders", "folder_id", folderID, "error", err)
 		flash.Error(w, "Failed to permanently delete folder")
 		http.Redirect(w, r, "/deleted", http.StatusSeeOther)

@@ -72,10 +72,23 @@ func main() {
 		log.Fatalf("Failed to initialize session manager: %v", err)
 	}
 
+	if cfg.Env == "production" && len(cfg.TrustedProxyCIDRs) == 0 {
+		logger.Warn("TRUSTED_PROXY_CIDRS is not set: behind a reverse proxy, all clients share one rate limit")
+	}
+
+	// Repair data left behind by earlier versions
+	if err := handlers.PurgeDeletedUsers(context.Background(), db, storageService); err != nil {
+		logger.Error("failed to purge deleted users", "error", err)
+	}
+	if err := handlers.RecalculateStorageUsage(db); err != nil {
+		logger.Error("failed to recalculate storage usage", "error", err)
+	}
+
 	r := chi.NewRouter()
 
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
+	r.Use(routes.ClientIP(cfg.TrustedProxyCIDRs))
+	r.Use(internalMiddleware.WriteTimeout(2 * time.Minute))
 	r.Use(internalMiddleware.LoggingMiddleware)
 	r.Use(internalMiddleware.RecoverMiddleware)
 	r.Use(internalMiddleware.SecurityHeaders)
@@ -91,6 +104,10 @@ func main() {
 
 	versionInfo := fmt.Sprintf("%s (commit: %s, built: %s)", version, commit, date)
 	fileHandler, deletedHandler := routes.Setup(r, db, cfg, storageService, sessionManager, oidcProvider, versionInfo)
+
+	if err := fileHandler.ResumeInterruptedUploads(); err != nil {
+		logger.Error("failed to resume interrupted uploads", "error", err)
+	}
 
 	// Start upload session cleanup worker
 	uploadCleanupTicker := time.NewTicker(1 * time.Hour)
@@ -123,46 +140,50 @@ func main() {
 		"version", versionInfo,
 	)
 
-	// Configure server with appropriate timeouts for large file uploads
 	// ReadHeaderTimeout protects against Slowloris attacks while allowing
-	// unlimited body streaming for multi-gigabyte uploads.
-	// WriteTimeout set to 10 minutes to allow large file downloads while preventing slow-read attacks.
+	// unlimited body streaming for multi-gigabyte uploads. Responses are covered
+	// by the WriteTimeout middleware; the server's own WriteTimeout would cut off
+	// large downloads.
 	server := &http.Server{
 		Addr:              addr,
 		Handler:           r,
 		ReadHeaderTimeout: 10 * time.Second,
-		WriteTimeout:      10 * time.Minute, // Set a reasonable write timeout to prevent slow-read attacks
 		IdleTimeout:       120 * time.Second,
 	}
+	server.RegisterOnShutdown(fileHandler.StopStreams)
 
-	// Graceful shutdown support
+	// Graceful shutdown support. ListenAndServe returns as soon as shutdown
+	// starts, so main has to wait for it to finish.
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
+
 		sigChan := make(chan os.Signal, 1)
 		signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 		<-sigChan
 
-		logger.Info("shutdown signal received, draining upload queue...")
-
-		// Stop accepting new uploads
-		fileHandler.Shutdown()
-
-		// Stop trash cleanup worker
-		deletedHandler.Shutdown()
-
-		// Stop upload cleanup worker
-		close(uploadCleanupDone)
-
-		// Shutdown HTTP server
+		// Stop accepting requests and let running ones finish first, because
+		// they can still add uploads to the queue.
+		logger.Info("shutdown signal received, finishing active requests...")
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if err := server.Shutdown(ctx); err != nil {
-			logger.Error("server shutdown error", "error", err)
+			logger.Error("closing remaining connections", "error", err)
+			_ = server.Close()
 		}
+
+		logger.Info("draining upload queue...")
+		fileHandler.Shutdown()
+
+		// Stop the cleanup workers
+		deletedHandler.Shutdown()
+		close(uploadCleanupDone)
 	}()
 
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("Server failed to start: %v", err)
 	}
+	<-shutdownDone
 
 	logger.Info("server shutdown complete")
 }

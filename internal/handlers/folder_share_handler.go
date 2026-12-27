@@ -1,8 +1,6 @@
 package handlers
 
 import (
-	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"path"
@@ -17,7 +15,6 @@ import (
 	"github.com/agjmills/trove/internal/auth"
 	"github.com/agjmills/trove/internal/database/models"
 	"github.com/agjmills/trove/internal/flash"
-	"github.com/agjmills/trove/internal/logger"
 	"github.com/agjmills/trove/internal/storage"
 )
 
@@ -73,13 +70,10 @@ func (h *FolderShareHandler) isUnlocked(r *http.Request, token string) bool {
 // that live directly in or under the shared folder path.
 func (h *FolderShareHandler) folderFiles(link *models.FolderShareLink) ([]models.File, error) {
 	var files []models.File
-	prefix := link.FolderPath
-	if !strings.HasSuffix(prefix, "/") {
-		prefix += "/"
-	}
+	cond, args := inFolder("logical_path", link.FolderPath)
 	err := h.db.
-		Where("user_id = ? AND trashed_at IS NULL AND upload_status = 'completed' AND (logical_path = ? OR logical_path LIKE ?)",
-			link.UserID, link.FolderPath, prefix+"%").
+		Where("user_id = ? AND trashed_at IS NULL AND upload_status = 'completed'", link.UserID).
+		Where(cond, args...).
 		Find(&files).Error
 	sortFilesByPathAndFilenameNaturally(files)
 	return files, err
@@ -116,10 +110,7 @@ func (h *FolderShareHandler) renderFolderListing(w http.ResponseWriter, _ *http.
 		folderName = "Root"
 	}
 
-	prefix := link.FolderPath
-	if !strings.HasSuffix(prefix, "/") {
-		prefix += "/"
-	}
+	prefix := subtreePrefix(link.FolderPath)
 	entries := make([]FileEntry, 0, len(files))
 	for _, f := range files {
 		rel := ""
@@ -152,7 +143,7 @@ func (h *FolderShareHandler) ShowFolderShareManagement(w http.ResponseWriter, r 
 	// Root is always valid; other folders must exist
 	if folderPath != "/" {
 		var folderCount, fileCount int64
-		h.db.Model(&models.Folder{}).Where("user_id = ? AND folder_path = ?", user.ID, folderPath).Count(&folderCount)
+		h.db.Model(&models.Folder{}).Where("user_id = ? AND folder_path = ? AND trashed_at IS NULL", user.ID, folderPath).Count(&folderCount)
 		h.db.Model(&models.File{}).Where("user_id = ? AND logical_path = ? AND trashed_at IS NULL", user.ID, folderPath).Count(&fileCount)
 		if folderCount == 0 && fileCount == 0 {
 			http.NotFound(w, r)
@@ -195,7 +186,7 @@ func (h *FolderShareHandler) CreateFolderShareLink(w http.ResponseWriter, r *htt
 
 	if folderPath != "/" {
 		var folderCount, fileCount int64
-		h.db.Model(&models.Folder{}).Where("user_id = ? AND folder_path = ?", user.ID, folderPath).Count(&folderCount)
+		h.db.Model(&models.Folder{}).Where("user_id = ? AND folder_path = ? AND trashed_at IS NULL", user.ID, folderPath).Count(&folderCount)
 		h.db.Model(&models.File{}).Where("user_id = ? AND logical_path = ? AND trashed_at IS NULL", user.ID, folderPath).Count(&fileCount)
 		if folderCount == 0 && fileCount == 0 {
 			http.NotFound(w, r)
@@ -300,9 +291,17 @@ func (h *FolderShareHandler) AccessFolderShareLink(w http.ResponseWriter, r *htt
 		return
 	}
 
+	if link.MaxUses != nil && h.isUnlocked(r, token) {
+		h.renderFolderListing(w, r, link)
+		return
+	}
+
 	if !h.consumeFolderUse(link) {
 		http.NotFound(w, r)
 		return
+	}
+	if link.MaxUses != nil {
+		h.sessionManager.Put(r.Context(), folderShareSessionKey(token), true)
 	}
 
 	h.renderFolderListing(w, r, link)
@@ -345,7 +344,9 @@ func (h *FolderShareHandler) DownloadSharedFolderFile(w http.ResponseWriter, r *
 		return
 	}
 
-	if link.PasswordHash != nil && !h.isUnlocked(r, token) {
+	// Opening the listing is what uses up a limited link, so downloads need a
+	// session that has done so.
+	if (link.PasswordHash != nil || link.MaxUses != nil) && !h.isUnlocked(r, token) {
 		http.Redirect(w, r, "/f/"+token, http.StatusSeeOther)
 		return
 	}
@@ -358,34 +359,19 @@ func (h *FolderShareHandler) DownloadSharedFolderFile(w http.ResponseWriter, r *
 
 	// Verify the file belongs to the share owner and lives within the shared folder.
 	var file models.File
-	prefix := link.FolderPath
-	if !strings.HasSuffix(prefix, "/") {
-		prefix += "/"
-	}
-	if err := h.db.Where(
-		"id = ? AND user_id = ? AND trashed_at IS NULL AND (logical_path = ? OR logical_path LIKE ?)",
-		fileID, link.UserID, link.FolderPath, prefix+"%",
-	).First(&file).Error; err != nil {
+	cond, args := inFolder("logical_path", link.FolderPath)
+	if err := h.db.
+		Where("id = ? AND user_id = ? AND trashed_at IS NULL AND upload_status = 'completed'", fileID, link.UserID).
+		Where(cond, args...).
+		First(&file).Error; err != nil {
 		http.NotFound(w, r)
 		return
 	}
 
-	reader, err := h.storage.Open(r.Context(), file.StoragePath)
-	if err != nil {
-		http.Error(w, "File not found", http.StatusNotFound)
-		return
-	}
-	defer reader.Close() //nolint:errcheck
-
-	safeFilename := strings.ReplaceAll(file.Filename, `"`, `\"`)
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`,
-		safeFilename, url.PathEscape(file.Filename)))
-	w.Header().Set("Content-Type", file.MimeType)
-	if file.FileSize > 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(file.FileSize, 10))
-	}
-
-	if _, err := io.Copy(w, reader); err != nil {
-		logger.Error("error streaming shared folder file", "path", file.StoragePath, "error", err)
-	}
+	serveObject(w, r, h.storage, objectResponse{
+		path:        file.StoragePath,
+		contentType: file.MimeType,
+		disposition: contentDisposition("attachment", file.Filename),
+		version:     file.Hash,
+	})
 }

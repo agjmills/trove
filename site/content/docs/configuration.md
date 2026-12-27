@@ -12,7 +12,7 @@ All configuration is via environment variables, typically in a `.env` file.
 | `TROVE_PORT` | `8080` | Port to listen on |
 | `ENV` | `production` | `development` or `production` |
 | `ENABLE_REGISTRATION` | `true` | Allow new user registration |
-| `TRUSTED_PROXY_CIDRS` | | Proxy network CIDR (required behind a reverse proxy) |
+| `TRUSTED_PROXY_CIDRS` | | Proxy network CIDR. Needed behind a reverse proxy to identify clients for rate limiting |
 
 ## Database
 

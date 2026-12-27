@@ -10,6 +10,18 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
 
@@ -31,6 +43,29 @@ jobs:
           name: coverage
           path: coverage.out
 
+      - name: Run regression tests on PostgreSQL
+        run: go test -race ./internal/routes -run '^TestRegression'
+        env:
+          TEST_POSTGRES_HOST: localhost
+          TEST_POSTGRES_PASSWORD: postgres
+
+  vulnerabilities:
+    name: Vulnerability Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: govulncheck
+        run: |
+          GOTOOLCHAIN=auto go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
@@ -46,7 +81,7 @@ jobs:
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v7
         with:
-          version: "v2.11.4"
+          version: "v2.16.0"
 
   goreleaser-check:
     name: GoReleaser Config Check

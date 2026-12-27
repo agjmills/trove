@@ -2,8 +2,10 @@ package middleware
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/agjmills/trove/internal/logger"
@@ -28,11 +30,37 @@ func (rw *responseWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
+// Unwrap exposes the underlying writer to http.ResponseController.
+func (rw *responseWriter) Unwrap() http.ResponseWriter {
+	return rw.ResponseWriter
+}
+
 // Flush implements http.Flusher interface to support SSE streaming
 func (rw *responseWriter) Flush() {
 	if flusher, ok := rw.ResponseWriter.(http.Flusher); ok {
 		flusher.Flush()
 	}
+}
+
+// routePattern returns the matched route (e.g. "/files/{id}") so metric labels
+// have bounded cardinality. It must be called after the request was routed.
+func routePattern(r *http.Request) string {
+	if rctx := chi.RouteContext(r.Context()); rctx != nil {
+		if pattern := rctx.RoutePattern(); pattern != "" && pattern != "/*" {
+			return pattern
+		}
+	}
+	return "unmatched"
+}
+
+// metricMethod maps unknown request methods to a single label value.
+func metricMethod(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch,
+		http.MethodDelete, http.MethodOptions, http.MethodConnect, http.MethodTrace:
+		return method
+	}
+	return "OTHER"
 }
 
 // LoggingMiddleware logs HTTP requests with structured logging
@@ -60,12 +88,19 @@ func LoggingMiddleware(next http.Handler) http.Handler {
 		duration := time.Since(start)
 
 		// Record metrics
-		metrics.RecordHTTPRequest(r.Method, r.URL.Path, wrapped.statusCode, duration)
+		pattern := routePattern(r)
+		metrics.RecordHTTPRequest(metricMethod(r.Method), pattern, wrapped.statusCode, duration)
+
+		// Share tokens grant access on their own, so keep them out of the logs.
+		path := r.URL.Path
+		if strings.Contains(pattern, "{token}") {
+			path = pattern
+		}
 
 		// Log request details
 		logger.Info("http request",
 			"method", r.Method,
-			"path", r.URL.Path,
+			"path", path,
 			"status", wrapped.statusCode,
 			"duration_ms", duration.Milliseconds(),
 			"bytes", wrapped.written,

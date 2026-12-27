@@ -30,9 +30,12 @@ import (
 	"github.com/agjmills/trove/internal/config"
 	"github.com/agjmills/trove/internal/database/models"
 	"github.com/agjmills/trove/internal/flash"
+	"github.com/agjmills/trove/internal/metrics"
 	"github.com/agjmills/trove/internal/storage"
 	"github.com/agjmills/trove/internal/transcode"
 )
+
+const uploadInterruptedMessage = "The upload was interrupted by a server restart. Please upload the file again."
 
 type uploadJob struct {
 	fileID   uint
@@ -51,6 +54,12 @@ type FileHandler struct {
 	uploadQueue chan uploadJob
 	wg          sync.WaitGroup
 	pendingJobs sync.WaitGroup // tracks jobs currently being processed
+
+	queueMu     sync.RWMutex // guards queueClosed and closing uploadQueue
+	queueClosed bool
+
+	stopOnce sync.Once
+	stop     chan struct{} // closed when the server starts shutting down
 }
 
 func NewFileHandler(db *gorm.DB, cfg *config.Config, storage storage.StorageBackend) *FileHandler {
@@ -59,6 +68,7 @@ func NewFileHandler(db *gorm.DB, cfg *config.Config, storage storage.StorageBack
 		cfg:         cfg,
 		storage:     storage,
 		uploadQueue: make(chan uploadJob, 100), // Buffer up to 100 pending uploads
+		stop:        make(chan struct{}),
 	}
 
 	// Start background workers (adjust number based on your needs)
@@ -71,10 +81,85 @@ func NewFileHandler(db *gorm.DB, cfg *config.Config, storage storage.StorageBack
 	return h
 }
 
-// Shutdown gracefully stops the background workers
+// StopStreams ends open status streams. They would otherwise keep running until
+// the client disconnects and hold up a graceful server shutdown.
+func (h *FileHandler) StopStreams() {
+	h.stopOnce.Do(func() { close(h.stop) })
+}
+
+// Shutdown finishes the queued uploads and stops the background workers. Call it
+// after the HTTP server has stopped, so that no new uploads arrive.
 func (h *FileHandler) Shutdown() {
-	close(h.uploadQueue)
+	h.StopStreams()
+
+	h.queueMu.Lock()
+	if !h.queueClosed {
+		h.queueClosed = true
+		close(h.uploadQueue)
+	}
+	h.queueMu.Unlock()
+
 	h.wg.Wait()
+}
+
+// enqueueUpload hands a file to the background workers. It returns false if the
+// queue is full or shutting down.
+func (h *FileHandler) enqueueUpload(job uploadJob) bool {
+	h.queueMu.RLock()
+	defer h.queueMu.RUnlock()
+	if h.queueClosed {
+		return false
+	}
+
+	h.pendingJobs.Add(1)
+	select {
+	case h.uploadQueue <- job:
+		return true
+	default:
+		h.pendingJobs.Done() // Undo the Add since job won't be processed
+		return false
+	}
+}
+
+// ResumeInterruptedUploads picks up uploads that a previous run accepted but did
+// not finish storing. Call it once at startup, before serving requests. Files
+// whose temporary copy is gone are marked as failed so the user is told.
+func (h *FileHandler) ResumeInterruptedUploads() error {
+	var files []models.File
+	if err := h.db.Where("upload_status IN ?", []string{"pending", "uploading"}).Order("id").Find(&files).Error; err != nil {
+		return err
+	}
+
+	var jobs []uploadJob
+	for _, file := range files {
+		if file.TempPath != "" {
+			if info, err := os.Stat(file.TempPath); err == nil && info.Size() == file.FileSize {
+				jobs = append(jobs, uploadJob{fileID: file.ID, tempPath: file.TempPath})
+				continue
+			}
+			_ = os.Remove(file.TempPath)
+		}
+		h.markUploadFailed(file, uploadInterruptedMessage)
+	}
+	if len(jobs) == 0 {
+		return nil
+	}
+
+	log.Printf("Resuming %d interrupted uploads", len(jobs))
+	h.wg.Add(1)
+	h.pendingJobs.Add(len(jobs))
+	go func() {
+		defer h.wg.Done()
+		for _, job := range jobs {
+			select {
+			case <-h.stop: // Left as is: the next start resumes them.
+			default:
+				h.processUpload(job)
+			}
+			h.pendingJobs.Done()
+		}
+	}()
+	return nil
 }
 
 // isAllowedOrigin checks if the given origin is in the configured CORS allowlist.
@@ -120,21 +205,27 @@ func (h *FileHandler) processUpload(job uploadJob) {
 	h.db.Model(&file).Update("upload_status", "uploading")
 
 	// Check for deduplication
-	var existingFile models.File
-	if err := h.db.Where("user_id = ? AND hash = ? AND upload_status = ?", file.UserID, file.Hash, "completed").
-		Where("id != ?", file.ID).First(&existingFile).Error; err == nil {
-		// Duplicate found - reuse existing storage path
-		log.Printf("Upload worker: deduplication - reusing storage path %s", existingFile.StoragePath)
-
-		if err := h.db.Model(&file).Updates(map[string]interface{}{
-			"storage_path":  existingFile.StoragePath,
+	deduplicated := false
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		if err := lockUser(tx, file.UserID); err != nil {
+			return err
+		}
+		existing, err := findDuplicate(tx, h.cfg, file.UserID, file.Hash, file.ID)
+		if err != nil || existing == nil {
+			return err
+		}
+		deduplicated = true
+		log.Printf("Upload worker: deduplication - reusing storage path %s", existing.StoragePath)
+		return tx.Model(&file).Updates(map[string]interface{}{
+			"storage_path":  existing.StoragePath,
 			"upload_status": "completed",
 			"temp_path":     "",
-		}).Error; err != nil {
-			log.Printf("Upload worker: failed to update file record: %v", err)
-		}
-
-		// Clean up temp file
+		}).Error
+	})
+	if err != nil {
+		// Not fatal: store the file as a separate copy instead.
+		log.Printf("Upload worker: deduplication failed for file %d: %v", job.fileID, err)
+	} else if deduplicated {
 		_ = os.Remove(job.tempPath)
 		return
 	}
@@ -489,39 +580,6 @@ func (h *FileHandler) Upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Calculate unique display filename for this folder
-	displayFilename := h.getUniqueFilename(user.ID, folderPath, originalFilename)
-
-	// Check if we already have a completed file with this hash (fast deduplication)
-	var existingFile models.File
-	existingErr := h.db.Where("user_id = ? AND hash = ? AND upload_status = ?", user.ID, hash, "completed").
-		First(&existingFile).Error
-
-	var storagePath string
-	var uploadStatus string
-	var tempPathForDB string
-	var isDuplicate bool
-
-	if existingErr == nil {
-		// Immediate deduplication - reuse existing storage path
-		storagePath = existingFile.StoragePath
-		uploadStatus = "completed"
-		isDuplicate = true
-		log.Printf("Deduplication: hash %s exists, reusing %s (no upload needed)", hash[:16], storagePath)
-		// Can delete temp file immediately
-		defer func() { _ = os.Remove(tempFilePath) }()
-	} else {
-		// New file - will be uploaded in background
-		// Use a placeholder path that will be updated by the worker
-		storagePath = fmt.Sprintf("pending-%s%s", uuid.New().String(), filepath.Ext(originalFilename))
-		uploadStatus = "pending"
-		tempPathForDB = tempFilePath
-		isDuplicate = false
-		log.Printf("Upload: queued for background processing")
-		// DON'T delete temp file yet - worker will do it
-		tempFilePath = "" // Clear so defer doesn't delete it
-	}
-
 	// Parse comma-separated tags
 	var parsedTags []string
 	for _, t := range strings.Split(tagsRaw, ",") {
@@ -530,24 +588,63 @@ func (h *FileHandler) Upload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Create database record immediately
-	fileRecord := models.File{
-		UserID:           user.ID,
-		StoragePath:      storagePath,
-		LogicalPath:      folderPath,
-		Filename:         displayFilename,
-		OriginalFilename: originalFilename,
-		FileSize:         actualSize,
-		MimeType:         mimeType,
-		Hash:             hash,
-		UploadStatus:     uploadStatus,
-		TempPath:         tempPathForDB,
-		Tags:             datatypes.NewJSONType(parsedTags),
-	}
+	// Create the database record immediately
+	var fileRecord models.File
+	var existingFile *models.File
+	txErr := h.db.Transaction(func(tx *gorm.DB) error {
+		// This also locks the user, so that concurrent uploads cannot exceed the
+		// quota together or pick the same filename.
+		if err := reserveQuota(tx, user.ID, actualSize); err != nil {
+			return err
+		}
 
-	if err := h.db.Create(&fileRecord).Error; err != nil {
+		var err error
+		if existingFile, err = findDuplicate(tx, h.cfg, user.ID, hash, 0); err != nil {
+			return err
+		}
+		displayFilename, err := getUniqueFilename(tx, user.ID, folderPath, originalFilename)
+		if err != nil {
+			return err
+		}
+
+		fileRecord = models.File{
+			UserID:           user.ID,
+			LogicalPath:      folderPath,
+			Filename:         displayFilename,
+			OriginalFilename: originalFilename,
+			FileSize:         actualSize,
+			MimeType:         mimeType,
+			Hash:             hash,
+			Tags:             datatypes.NewJSONType(parsedTags),
+		}
+		if existingFile != nil {
+			// Immediate deduplication - reuse existing storage path
+			fileRecord.StoragePath = existingFile.StoragePath
+			fileRecord.UploadStatus = "completed"
+		} else {
+			// New file - stored in the background. The worker replaces the
+			// placeholder path.
+			fileRecord.StoragePath = fmt.Sprintf("pending-%s%s", uuid.New().String(), filepath.Ext(originalFilename))
+			fileRecord.UploadStatus = "pending"
+			fileRecord.TempPath = tempFilePath
+		}
+		return tx.Create(&fileRecord).Error
+	})
+	if errors.Is(txErr, errQuotaExceeded) {
+		http.Error(w, "Storage quota exceeded", http.StatusInsufficientStorage)
+		return
+	}
+	if txErr != nil {
+		log.Printf("Upload: failed to save file metadata: %v", txErr)
 		http.Error(w, "Failed to save file metadata", http.StatusInternalServerError)
 		return
+	}
+	isDuplicate := existingFile != nil
+	displayFilename := fileRecord.Filename
+	metrics.RecordFileUpload(strconv.FormatUint(uint64(user.ID), 10))
+
+	if !isDuplicate {
+		tempFilePath = "" // The background worker removes it from here on.
 	}
 
 	// Handle video transcoding for the new record:
@@ -570,25 +667,16 @@ func (h *FileHandler) Upload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Update user storage quota (always count it immediately)
-	if err := h.db.Model(&models.User{}).Where("id = ?", user.ID).
-		UpdateColumn("storage_used", gorm.Expr("storage_used + ?", actualSize)).Error; err != nil {
-		log.Printf("Warning: failed to update user storage: %v", err)
-	}
-
 	// Queue background upload if not a duplicate
 	if !isDuplicate {
-		h.pendingJobs.Add(1)
-		select {
-		case h.uploadQueue <- uploadJob{fileID: fileRecord.ID, tempPath: tempPathForDB}:
+		if h.enqueueUpload(uploadJob{fileID: fileRecord.ID, tempPath: fileRecord.TempPath}) {
 			log.Printf("Upload: queued file %d for background upload", fileRecord.ID)
-		default:
-			h.pendingJobs.Done() // Undo the Add since job won't be processed
+		} else {
 			log.Printf("Warning: upload queue full, marking file %d as failed", fileRecord.ID)
 			// Queue is full - mark as failed instead of deleting
 			h.markUploadFailed(fileRecord, "Upload queue is full. Please try again later.")
 			// Clean up temp file since no worker will process it
-			_ = os.Remove(tempPathForDB)
+			_ = os.Remove(fileRecord.TempPath)
 		}
 	}
 
@@ -604,35 +692,28 @@ func (h *FileHandler) Upload(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, folderRedirectURL(folderPath), http.StatusSeeOther)
 }
 
-// getUniqueFilename checks if a file with the same name exists in the folder and returns a unique name
-func (h *FileHandler) getUniqueFilename(userID uint, logicalPath, originalFilename string) string {
-	// Check if file exists in this folder
-	var count int64
-	h.db.Model(&models.File{}).
-		Where("user_id = ? AND logical_path = ? AND filename = ?", userID, logicalPath, originalFilename).
-		Count(&count)
-
-	if count == 0 {
-		return originalFilename
-	}
-
-	// File exists, find a unique name
+// getUniqueFilename returns originalFilename, or a numbered variation of it if the
+// folder already has a file with that name. Deleted files do not count.
+func getUniqueFilename(tx *gorm.DB, userID uint, logicalPath, originalFilename string) (string, error) {
 	ext := filepath.Ext(originalFilename)
 	nameWithoutExt := strings.TrimSuffix(originalFilename, ext)
 
+	name := originalFilename
 	for i := 1; i <= 10000; i++ {
-		newName := fmt.Sprintf("%s (%d)%s", nameWithoutExt, i, ext)
-		h.db.Model(&models.File{}).
-			Where("user_id = ? AND logical_path = ? AND filename = ?", userID, logicalPath, newName).
-			Count(&count)
-
-		if count == 0 {
-			return newName
+		var count int64
+		if err := tx.Model(&models.File{}).
+			Where("user_id = ? AND logical_path = ? AND filename = ? AND trashed_at IS NULL", userID, logicalPath, name).
+			Count(&count).Error; err != nil {
+			return "", err
 		}
+		if count == 0 {
+			return name, nil
+		}
+		name = fmt.Sprintf("%s (%d)%s", nameWithoutExt, i, ext)
 	}
 
 	// Fallback: use UUID suffix if too many collisions
-	return fmt.Sprintf("%s (%s)%s", nameWithoutExt, uuid.New().String()[:8], ext)
+	return fmt.Sprintf("%s (%s)%s", nameWithoutExt, uuid.New().String()[:8], ext), nil
 }
 
 func (h *FileHandler) CreateFolder(w http.ResponseWriter, r *http.Request) {
@@ -666,7 +747,7 @@ func (h *FileHandler) CreateFolder(w http.ResponseWriter, r *http.Request) {
 
 	// Check if folder already exists
 	var existingFolder models.Folder
-	result := h.db.Where("user_id = ? AND folder_path = ?", user.ID, newFolderPath).First(&existingFolder)
+	result := h.db.Where("user_id = ? AND folder_path = ? AND trashed_at IS NULL", user.ID, newFolderPath).First(&existingFolder)
 
 	if result.Error == nil {
 		// Folder already exists
@@ -713,43 +794,12 @@ func (h *FileHandler) Download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := r.Context()
-
-	// Check if file exists in storage
-	_, err := h.storage.Stat(ctx, file.StoragePath)
-	if errors.Is(err, storage.ErrNotFound) {
-		http.Error(w, "File not found in storage", http.StatusNotFound)
-		return
-	}
-	if err != nil {
-		http.Error(w, "Failed to access file", http.StatusInternalServerError)
-		return
-	}
-
-	// Open file from storage
-	reader, err := h.storage.Open(ctx, file.StoragePath)
-	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			http.Error(w, "File not found in storage", http.StatusNotFound)
-			return
-		}
-		http.Error(w, "Failed to open file", http.StatusInternalServerError)
-		return
-	}
-	defer reader.Close() //nolint:errcheck
-
-	// Set headers - use Filename for display name
-	w.Header().Set("Content-Type", file.MimeType)
-	// Escape quotes in filename and add UTF-8 encoded version for non-ASCII support
-	safeFilename := strings.ReplaceAll(file.Filename, `"`, `\"`)
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`,
-		safeFilename, url.PathEscape(file.Filename)))
-	w.Header().Set("Content-Length", strconv.FormatInt(file.FileSize, 10))
-
-	// Stream file to response
-	if _, err := io.Copy(w, reader); err != nil {
-		log.Printf("Warning: error streaming file %s: %v", file.StoragePath, err)
-	}
+	serveObject(w, r, h.storage, objectResponse{
+		path:        file.StoragePath,
+		contentType: file.MimeType,
+		disposition: contentDisposition("attachment", file.Filename),
+		version:     file.Hash,
+	})
 }
 
 // Preview serves a file for in-browser preview (inline disposition)
@@ -774,47 +824,26 @@ func (h *FileHandler) Preview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := r.Context()
-
-	// Check if file exists in storage
-	_, err := h.storage.Stat(ctx, file.StoragePath)
-	if errors.Is(err, storage.ErrNotFound) {
-		http.Error(w, "File not found in storage", http.StatusNotFound)
-		return
+	// Uploaded content must not run as part of this site: a script in it could
+	// act as the logged-in user. The sandbox gives it a separate origin and
+	// disables scripts. Browsers' built-in PDF viewers do not work in a sandbox,
+	// and do not run page scripts, so PDFs are exempt. nosniff ensures that
+	// content labeled as a PDF is not treated as anything else.
+	contentType := file.MimeType
+	csp := "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self'; frame-ancestors 'self'"
+	if mediaType, _, err := mime.ParseMediaType(contentType); err == nil && mediaType == "application/pdf" {
+		contentType = "application/pdf"
+		csp = "default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self'; worker-src 'self' blob:; connect-src 'self'; frame-ancestors 'self'"
 	}
-	if err != nil {
-		http.Error(w, "Failed to access file", http.StatusInternalServerError)
-		return
-	}
-
-	// Open file from storage
-	reader, err := h.storage.Open(ctx, file.StoragePath)
-	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			http.Error(w, "File not found in storage", http.StatusNotFound)
-			return
-		}
-		http.Error(w, "Failed to open file", http.StatusInternalServerError)
-		return
-	}
-	defer reader.Close() //nolint:errcheck
-
-	// Set headers for inline display
-	w.Header().Set("Content-Type", file.MimeType)
-	// Use inline disposition to allow browser preview
-	safeFilename := strings.ReplaceAll(file.Filename, `"`, `\"`)
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s"; filename*=UTF-8''%s`,
-		safeFilename, url.PathEscape(file.Filename)))
-	w.Header().Set("Content-Length", strconv.FormatInt(file.FileSize, 10))
-
-	// Add security headers for preview
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self'; worker-src 'self' blob:; connect-src 'self';")
+	w.Header().Set("Content-Security-Policy", csp)
 
-	// Stream file to response
-	if _, err := io.Copy(w, reader); err != nil {
-		log.Printf("Warning: error streaming file %s: %v", file.StoragePath, err)
-	}
+	serveObject(w, r, h.storage, objectResponse{
+		path:        file.StoragePath,
+		contentType: contentType,
+		disposition: contentDisposition("inline", file.Filename),
+		version:     file.Hash,
+	})
 }
 
 // ViewFile displays a file view page with preview and metadata
@@ -1048,10 +1077,10 @@ func (h *FileHandler) DeleteFolder(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Soft delete all subfolders
-		escapedFullFolderPath := escapeSQLLike(fullFolderPath)
+		folderCond, folderArgs := underFolder("folder_path", fullFolderPath)
 		if err := tx.Model(&models.Folder{}).
-			Where("user_id = ? AND folder_path LIKE ? ESCAPE '\\' AND folder_path != ? AND trashed_at IS NULL",
-				user.ID, escapedFullFolderPath+"/%", fullFolderPath).
+			Where("user_id = ? AND trashed_at IS NULL", user.ID).
+			Where(folderCond, folderArgs...).
 			Updates(map[string]interface{}{
 				"trashed_at":           now,
 				"original_folder_path": gorm.Expr("folder_path"),
@@ -1060,9 +1089,10 @@ func (h *FileHandler) DeleteFolder(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Soft delete all files in subfolders
+		fileCond, fileArgs := underFolder("logical_path", fullFolderPath)
 		if err := tx.Model(&models.File{}).
-			Where("user_id = ? AND logical_path LIKE ? ESCAPE '\\' AND trashed_at IS NULL",
-				user.ID, escapedFullFolderPath+"/%").
+			Where("user_id = ? AND trashed_at IS NULL", user.ID).
+			Where(fileCond, fileArgs...).
 			Updates(map[string]interface{}{
 				"trashed_at":            now,
 				"original_logical_path": gorm.Expr("logical_path"),
@@ -1154,6 +1184,8 @@ func (h *FileHandler) StatusStream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-h.stop:
+			return
 		case <-ticker.C:
 			// Query for files that are not completed (pending, uploading, failed)
 			// or whose video transcoding is still in progress.
@@ -1196,6 +1228,7 @@ func (h *FileHandler) StatusStream(w http.ResponseWriter, r *http.Request) {
 					if file.UploadStatus == "failed" && errorMsg != "" {
 						safeMessages := []string{
 							"Upload queue is full. Please try again later.",
+							uploadInterruptedMessage,
 							"Storage quota exceeded",
 							"File too large",
 							"Invalid file type",
@@ -1335,7 +1368,7 @@ func (h *FileHandler) RenameFile(w http.ResponseWriter, r *http.Request) {
 	// Check for name collision in the same folder
 	var count int64
 	h.db.Model(&models.File{}).
-		Where("user_id = ? AND logical_path = ? AND filename = ? AND id != ?", user.ID, file.LogicalPath, newName, file.ID).
+		Where("user_id = ? AND logical_path = ? AND filename = ? AND trashed_at IS NULL AND id != ?", user.ID, file.LogicalPath, newName, file.ID).
 		Count(&count)
 
 	if count > 0 {
@@ -1393,12 +1426,12 @@ func (h *FileHandler) MoveFile(w http.ResponseWriter, r *http.Request) {
 	if destinationFolder != "/" {
 		// Check if folder exists in folders table
 		var folderCount int64
-		h.db.Model(&models.Folder{}).Where("user_id = ? AND folder_path = ?", user.ID, destinationFolder).Count(&folderCount)
+		h.db.Model(&models.Folder{}).Where("user_id = ? AND folder_path = ? AND trashed_at IS NULL", user.ID, destinationFolder).Count(&folderCount)
 
 		// Also check if any files exist in this folder path (implicit folders)
 		var fileCount int64
 		if folderCount == 0 {
-			h.db.Model(&models.File{}).Where("user_id = ? AND logical_path = ?", user.ID, destinationFolder).Count(&fileCount)
+			h.db.Model(&models.File{}).Where("user_id = ? AND logical_path = ? AND trashed_at IS NULL", user.ID, destinationFolder).Count(&fileCount)
 		}
 
 		// If folder doesn't exist in either table, return error
@@ -1412,7 +1445,7 @@ func (h *FileHandler) MoveFile(w http.ResponseWriter, r *http.Request) {
 	// Check for name collision in the destination folder
 	var count int64
 	h.db.Model(&models.File{}).
-		Where("user_id = ? AND logical_path = ? AND filename = ? AND id != ?", user.ID, destinationFolder, file.Filename, file.ID).
+		Where("user_id = ? AND logical_path = ? AND filename = ? AND trashed_at IS NULL AND id != ?", user.ID, destinationFolder, file.Filename, file.ID).
 		Count(&count)
 
 	if count > 0 {
@@ -1484,7 +1517,7 @@ func (h *FileHandler) RenameFolder(w http.ResponseWriter, r *http.Request) {
 
 	// Check if a folder with the new name already exists in the same parent
 	var existingFolder models.Folder
-	if err := h.db.Where("user_id = ? AND folder_path = ?", user.ID, newPath).First(&existingFolder).Error; err == nil {
+	if err := h.db.Where("user_id = ? AND folder_path = ? AND trashed_at IS NULL", user.ID, newPath).First(&existingFolder).Error; err == nil {
 		flash.Error(w, "A folder with that name already exists")
 		http.Redirect(w, r, folderRedirectURL(currentFolder), http.StatusSeeOther)
 		return
@@ -1493,7 +1526,7 @@ func (h *FileHandler) RenameFolder(w http.ResponseWriter, r *http.Request) {
 	// Check for implicit folder collision (folder that exists because files are in it)
 	var implicitFolderCount int64
 	h.db.Model(&models.File{}).
-		Where("user_id = ? AND logical_path = ?", user.ID, newPath).
+		Where("user_id = ? AND logical_path = ? AND trashed_at IS NULL", user.ID, newPath).
 		Count(&implicitFolderCount)
 	if implicitFolderCount > 0 {
 		flash.Error(w, "A folder with that name already exists")
@@ -1503,7 +1536,7 @@ func (h *FileHandler) RenameFolder(w http.ResponseWriter, r *http.Request) {
 
 	// Verify the source folder exists before attempting rename
 	var sourceFolder models.Folder
-	if err := h.db.Where("user_id = ? AND folder_path = ?", user.ID, oldPath).First(&sourceFolder).Error; err != nil {
+	if err := h.db.Where("user_id = ? AND folder_path = ? AND trashed_at IS NULL", user.ID, oldPath).First(&sourceFolder).Error; err != nil {
 		flash.Error(w, "Folder not found")
 		http.Redirect(w, r, folderRedirectURL(currentFolder), http.StatusSeeOther)
 		return
@@ -1511,36 +1544,7 @@ func (h *FileHandler) RenameFolder(w http.ResponseWriter, r *http.Request) {
 
 	// Perform rename within a transaction
 	err := h.db.Transaction(func(tx *gorm.DB) error {
-		// Update the folder record itself
-		if err := tx.Model(&models.Folder{}).
-			Where("user_id = ? AND folder_path = ?", user.ID, oldPath).
-			Update("folder_path", newPath).Error; err != nil {
-			return err
-		}
-
-		// Update all subfolders (replace prefix)
-		escapedOldPath := escapeSQLLike(oldPath)
-		if err := tx.Model(&models.Folder{}).
-			Where("user_id = ? AND folder_path LIKE ? ESCAPE '\\'", user.ID, escapedOldPath+"/%").
-			Update("folder_path", gorm.Expr("REPLACE(folder_path, ?, ?)", oldPath+"/", newPath+"/")).Error; err != nil {
-			return err
-		}
-
-		// Update all files in the folder (exact match)
-		if err := tx.Model(&models.File{}).
-			Where("user_id = ? AND logical_path = ?", user.ID, oldPath).
-			Update("logical_path", newPath).Error; err != nil {
-			return err
-		}
-
-		// Update all files in subfolders (replace prefix)
-		if err := tx.Model(&models.File{}).
-			Where("user_id = ? AND logical_path LIKE ? ESCAPE '\\'", user.ID, escapedOldPath+"/%").
-			Update("logical_path", gorm.Expr("REPLACE(logical_path, ?, ?)", oldPath+"/", newPath+"/")).Error; err != nil {
-			return err
-		}
-
-		return nil
+		return moveFolderTree(tx, user.ID, oldPath, newPath)
 	})
 
 	if err != nil {
@@ -1607,7 +1611,7 @@ func (h *FileHandler) MoveFolder(w http.ResponseWriter, r *http.Request) {
 
 	// Verify the source folder exists
 	var sourceFolder models.Folder
-	if err := h.db.Where("user_id = ? AND folder_path = ?", user.ID, sourcePath).First(&sourceFolder).Error; err != nil {
+	if err := h.db.Where("user_id = ? AND folder_path = ? AND trashed_at IS NULL", user.ID, sourcePath).First(&sourceFolder).Error; err != nil {
 		log.Printf("Folder move failed - source not found: user_id=%d source=%s", user.ID, sourcePath)
 		flash.Error(w, "Source folder not found")
 		http.Redirect(w, r, folderRedirectURL(currentFolder), http.StatusSeeOther)
@@ -1618,12 +1622,12 @@ func (h *FileHandler) MoveFolder(w http.ResponseWriter, r *http.Request) {
 	if destinationFolder != "/" {
 		// Check if folder exists in folders table
 		var folderCount int64
-		h.db.Model(&models.Folder{}).Where("user_id = ? AND folder_path = ?", user.ID, destinationFolder).Count(&folderCount)
+		h.db.Model(&models.Folder{}).Where("user_id = ? AND folder_path = ? AND trashed_at IS NULL", user.ID, destinationFolder).Count(&folderCount)
 
 		// Also check if any files exist in this folder path (implicit folders)
 		var fileCount int64
 		if folderCount == 0 {
-			h.db.Model(&models.File{}).Where("user_id = ? AND logical_path = ?", user.ID, destinationFolder).Count(&fileCount)
+			h.db.Model(&models.File{}).Where("user_id = ? AND logical_path = ? AND trashed_at IS NULL", user.ID, destinationFolder).Count(&fileCount)
 		}
 
 		// If folder doesn't exist in either table, return error
@@ -1637,7 +1641,7 @@ func (h *FileHandler) MoveFolder(w http.ResponseWriter, r *http.Request) {
 
 	// Check if a folder with the same name already exists in the destination
 	var existingFolder models.Folder
-	if err := h.db.Where("user_id = ? AND folder_path = ?", user.ID, newPath).First(&existingFolder).Error; err == nil {
+	if err := h.db.Where("user_id = ? AND folder_path = ? AND trashed_at IS NULL", user.ID, newPath).First(&existingFolder).Error; err == nil {
 		log.Printf("Folder move failed - name collision: user_id=%d source=%s destination=%s", user.ID, sourcePath, newPath)
 		flash.Error(w, "A folder with that name already exists in the destination")
 		http.Redirect(w, r, folderRedirectURL(currentFolder), http.StatusSeeOther)
@@ -1647,7 +1651,7 @@ func (h *FileHandler) MoveFolder(w http.ResponseWriter, r *http.Request) {
 	// Check for implicit folder collision
 	var implicitFolderCount int64
 	h.db.Model(&models.File{}).
-		Where("user_id = ? AND logical_path = ?", user.ID, newPath).
+		Where("user_id = ? AND logical_path = ? AND trashed_at IS NULL", user.ID, newPath).
 		Count(&implicitFolderCount)
 	if implicitFolderCount > 0 {
 		log.Printf("Folder move failed - implicit folder collision: user_id=%d source=%s destination=%s", user.ID, sourcePath, newPath)
@@ -1658,36 +1662,7 @@ func (h *FileHandler) MoveFolder(w http.ResponseWriter, r *http.Request) {
 
 	// Perform move within a transaction
 	err := h.db.Transaction(func(tx *gorm.DB) error {
-		// Update the folder record itself
-		if err := tx.Model(&models.Folder{}).
-			Where("user_id = ? AND folder_path = ?", user.ID, sourcePath).
-			Update("folder_path", newPath).Error; err != nil {
-			return err
-		}
-
-		// Update all subfolders (replace prefix)
-		escapedSourcePath := escapeSQLLike(sourcePath)
-		if err := tx.Model(&models.Folder{}).
-			Where("user_id = ? AND folder_path LIKE ? ESCAPE '\\'", user.ID, escapedSourcePath+"/%").
-			Update("folder_path", gorm.Expr("REPLACE(folder_path, ?, ?)", sourcePath+"/", newPath+"/")).Error; err != nil {
-			return err
-		}
-
-		// Update all files in the folder (exact match)
-		if err := tx.Model(&models.File{}).
-			Where("user_id = ? AND logical_path = ?", user.ID, sourcePath).
-			Update("logical_path", newPath).Error; err != nil {
-			return err
-		}
-
-		// Update all files in subfolders (replace prefix)
-		if err := tx.Model(&models.File{}).
-			Where("user_id = ? AND logical_path LIKE ? ESCAPE '\\'", user.ID, escapedSourcePath+"/%").
-			Update("logical_path", gorm.Expr("REPLACE(logical_path, ?, ?)", sourcePath+"/", newPath+"/")).Error; err != nil {
-			return err
-		}
-
-		return nil
+		return moveFolderTree(tx, user.ID, sourcePath, newPath)
 	})
 
 	if err != nil {

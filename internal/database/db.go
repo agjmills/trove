@@ -2,6 +2,7 @@ package database
 
 import (
 	"fmt"
+	"strings"
 
 	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlite"
@@ -27,7 +28,7 @@ func Connect(cfg *config.Config) (*gorm.DB, error) {
 	case "sqlite":
 		// Use the modernc pure-Go driver explicitly so sqlite works in
 		// CGO_ENABLED=0 builds (e.g. the scratch-based Docker images).
-		dialector = &sqlite.Dialector{DSN: cfg.DBPath, DriverName: "sqlite"}
+		dialector = &sqlite.Dialector{DSN: sqliteDSN(cfg.DBPath), DriverName: "sqlite"}
 	default:
 		return nil, fmt.Errorf("unsupported database type: %s", cfg.DBType)
 	}
@@ -46,6 +47,21 @@ func Connect(cfg *config.Config) (*gorm.DB, error) {
 
 	logger.Info("database connected", "type", cfg.DBType)
 	return db, nil
+}
+
+// sqliteDSN adds the connection settings needed when several goroutines, plus
+// the separate transcoder process, use one SQLite file:
+//   - WAL lets readers proceed while a write is in progress.
+//   - busy_timeout waits for a competing writer instead of failing immediately.
+//   - _txlock=immediate takes the write lock when a transaction starts. Without
+//     it, two read-then-write transactions can deadlock, which SQLite reports
+//     as SQLITE_BUSY regardless of the busy timeout.
+func sqliteDSN(path string) string {
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	return path + sep + "_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_txlock=immediate"
 }
 
 func Migrate(db *gorm.DB) error {
@@ -227,17 +243,27 @@ func migrateStoragePath(db *gorm.DB) error {
 	return nil
 }
 
+// createSessionsTable creates the scs session store table. An existing table is
+// kept, so sessions survive restarts, unless it has an incompatible schema.
 func createSessionsTable(db *gorm.DB) error {
+	if m := db.Migrator(); m.HasTable("sessions") {
+		for _, column := range []string{"token", "data", "expiry"} {
+			if m.HasColumn("sessions", column) {
+				continue
+			}
+			logger.Warn("sessions table has an outdated schema, recreating it", "missing_column", column)
+			if err := m.DropTable("sessions"); err != nil {
+				return err
+			}
+			break
+		}
+	}
+
 	// Get the database type
 	dbType := db.Dialector.Name() // nolint:staticcheck // QF1008: db.Name() is not available on gorm.DB
 
 	switch dbType {
 	case "postgres":
-		// Drop old sessions table if it exists with wrong schema
-		if err := db.Exec(`DROP TABLE IF EXISTS sessions CASCADE`).Error; err != nil {
-			return err
-		}
-		// Create new table
 		if err := db.Exec(`
 			CREATE TABLE IF NOT EXISTS sessions (
 				token TEXT PRIMARY KEY,
@@ -251,11 +277,6 @@ func createSessionsTable(db *gorm.DB) error {
 		return db.Exec(`CREATE INDEX IF NOT EXISTS sessions_expiry_idx ON sessions (expiry)`).Error
 
 	case "sqlite":
-		// Drop old sessions table if it exists with wrong schema
-		if err := db.Exec(`DROP TABLE IF EXISTS sessions`).Error; err != nil {
-			return err
-		}
-		// Create new table
 		if err := db.Exec(`
 			CREATE TABLE IF NOT EXISTS sessions (
 				token TEXT PRIMARY KEY,

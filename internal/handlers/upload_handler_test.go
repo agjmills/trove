@@ -44,6 +44,7 @@ func setupUploadHandlerTest(t *testing.T) (*UploadHandler, *gorm.DB, *models.Use
 	}
 
 	cfg := &config.Config{
+		MaxUploadSize:              100 * 1024 * 1024,
 		UploadChunkSize:            5 * 1024 * 1024, // 5MB
 		UploadSessionTimeout:       24 * time.Hour,
 		UploadSessionRetentionDays: 7,

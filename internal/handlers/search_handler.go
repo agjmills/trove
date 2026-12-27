@@ -20,7 +20,7 @@ func NewSearchHandler(db *gorm.DB, cfg *config.Config) *SearchHandler {
 	return &SearchHandler{db: db, cfg: cfg}
 }
 
-// Search handles GET /search?q= — full-text filename search for the authenticated user.
+// Search handles GET /search?q= — substring search over file names, folder paths and tags for the authenticated user.
 func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	user := auth.GetUser(r)
 	if user == nil {
@@ -32,11 +32,11 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 
 	var results []models.File
 	if q != "" {
-		pattern := "%" + strings.ToLower(q) + "%"
+		pattern := "%" + escapeSQLLike(strings.ToLower(q)) + "%"
 		h.db.Where(
 			`user_id = ? AND trashed_at IS NULL AND upload_status = 'completed'
-			AND (LOWER(filename) LIKE ? OR LOWER(original_filename) LIKE ? OR LOWER(logical_path) LIKE ?
-			     OR LOWER(CAST(tags AS TEXT)) LIKE ?)`,
+			AND (LOWER(filename) LIKE ? ESCAPE '\' OR LOWER(original_filename) LIKE ? ESCAPE '\'
+			     OR LOWER(logical_path) LIKE ? ESCAPE '\' OR LOWER(CAST(tags AS TEXT)) LIKE ? ESCAPE '\')`,
 			user.ID, pattern, pattern, pattern, pattern,
 		).Find(&results)
 		sortFilesByPathAndFilenameNaturally(results)

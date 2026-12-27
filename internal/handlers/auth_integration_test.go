@@ -39,7 +39,7 @@ func newTestApp(t *testing.T) *testApp {
 		t.Fatalf("Failed to open test database: %v", err)
 	}
 
-	err = db.AutoMigrate(&models.User{}, &models.File{}, &models.Folder{})
+	err = db.AutoMigrate(&models.User{}, &models.File{}, &models.Folder{}, &models.UploadSession{}, &models.TranscodeJob{}, &models.ShareLink{}, &models.FolderShareLink{})
 	if err != nil {
 		t.Fatalf("Failed to migrate database: %v", err)
 	}
@@ -490,7 +490,8 @@ func TestChangePasswordIntegration(t *testing.T) {
 			// Reset password for next test
 			if tc.expectedStatus == http.StatusOK {
 				hashedPass, _ := auth.HashPassword("oldpassword123", app.cfg.BcryptCost)
-				app.db.Model(&models.User{}).Where("id = ?", user.ID).Update("password_hash", hashedPass)
+				app.db.Model(&models.User{}).Where("id = ?", user.ID).
+					Updates(map[string]any{"password_hash": hashedPass, "session_version": 0})
 			}
 		})
 	}

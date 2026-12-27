@@ -3,10 +3,7 @@ package handlers
 import (
 	"crypto/rand"
 	"encoding/base64"
-	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -17,7 +14,6 @@ import (
 	"github.com/agjmills/trove/internal/auth"
 	"github.com/agjmills/trove/internal/database/models"
 	"github.com/agjmills/trove/internal/flash"
-	"github.com/agjmills/trove/internal/logger"
 	"github.com/agjmills/trove/internal/storage"
 )
 
@@ -53,26 +49,17 @@ func (h *ShareHandler) consumeUse(link *models.ShareLink) bool {
 	return true
 }
 
-// streamFile writes the file contents to the response with appropriate headers.
-func (h *ShareHandler) streamFile(w http.ResponseWriter, r *http.Request, file models.File) {
-	reader, err := h.storage.Open(r.Context(), file.StoragePath)
-	if err != nil {
-		http.Error(w, "File not found", http.StatusNotFound)
-		return
-	}
-	defer reader.Close() //nolint:errcheck
-
-	safeFilename := strings.ReplaceAll(file.Filename, `"`, `\"`)
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`,
-		safeFilename, url.PathEscape(file.Filename)))
-	w.Header().Set("Content-Type", file.MimeType)
-	if file.FileSize > 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(file.FileSize, 10))
-	}
-
-	if _, err := io.Copy(w, reader); err != nil {
-		logger.Error("error streaming shared file", "path", file.StoragePath, "error", err)
-	}
+// streamFile sends the shared file as a download.
+func (h *ShareHandler) streamFile(w http.ResponseWriter, r *http.Request, link *models.ShareLink) {
+	serveObject(w, r, h.storage, objectResponse{
+		path:        link.File.StoragePath,
+		contentType: link.File.MimeType,
+		disposition: contentDisposition("attachment", link.File.Filename),
+		version:     link.File.Hash,
+		// Every request spends a use, so do not invite clients to split a
+		// limited download into several.
+		noRanges: link.MaxUses != nil,
+	})
 }
 
 // showPasswordForm renders the password entry page for a protected share link.
@@ -99,7 +86,7 @@ func (h *ShareHandler) lookupValidLink(w http.ResponseWriter, token string) *mod
 		http.Error(w, "404 page not found", http.StatusNotFound)
 		return nil
 	}
-	if link.File.ID == 0 || link.File.SoftDeletedAt != nil {
+	if link.File.ID == 0 || link.File.SoftDeletedAt != nil || link.File.UploadStatus != "completed" {
 		http.Error(w, "404 page not found", http.StatusNotFound)
 		return nil
 	}
@@ -230,7 +217,7 @@ func (h *ShareHandler) AccessShareLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.streamFile(w, r, link.File)
+	h.streamFile(w, r, link)
 }
 
 // VerifySharePassword handles POST /s/{token}.
@@ -259,5 +246,5 @@ func (h *ShareHandler) VerifySharePassword(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	h.streamFile(w, r, link.File)
+	h.streamFile(w, r, link)
 }

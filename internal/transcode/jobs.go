@@ -61,7 +61,10 @@ func ClaimNext(db *gorm.DB) (*models.TranscodeJob, error) {
 
 	err := db.Transaction(func(tx *gorm.DB) error {
 		q := tx.Where("status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)",
-			JobPending, time.Now()).Order("created_at").Limit(1)
+			JobPending, time.Now()).
+			// The original must be in storage before it can be converted.
+			Where("file_id NOT IN (SELECT id FROM files WHERE upload_status <> 'completed' AND deleted_at IS NULL)").
+			Order("created_at").Limit(1)
 		// SKIP LOCKED lets multiple workers claim distinct jobs concurrently
 		// on Postgres; other backends fall back to plain row locking.
 		if db.Dialector.Name() == "postgres" { // nolint:staticcheck // QF1008: db.Name() is not available on gorm.DB

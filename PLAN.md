@@ -9,7 +9,7 @@ Self-hostable file storage in Go with server-side rendering, minimal JS, Docker 
 - [x] Project structure, Go modules, Chi router, GORM
 - [x] PostgreSQL + SQLite fallback with migrations
 - [x] Config management (.env), static file serving
-- [x] Docker dev environment (Go 1.25 Alpine + Air hot reload)
+- [x] Docker dev environment (Go 1.27 Alpine + Air hot reload)
 
 ### Authentication ✅
 - [x] User model with bcrypt password hashing

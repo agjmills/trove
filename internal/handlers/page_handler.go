@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/maruel/natural"
 	"gorm.io/gorm"
@@ -81,12 +82,12 @@ func (h *PageHandler) ShowFiles(w http.ResponseWriter, r *http.Request) {
 	if currentFolder != "/" {
 		// Check if folder exists in folders table
 		var folderCount int64
-		h.db.Model(&models.Folder{}).Where("user_id = ? AND folder_path = ?", user.ID, currentFolder).Count(&folderCount)
+		h.db.Model(&models.Folder{}).Where("user_id = ? AND folder_path = ? AND trashed_at IS NULL", user.ID, currentFolder).Count(&folderCount)
 
 		// Also check if any files exist in this folder path (implicit folders)
 		var fileCount int64
 		if folderCount == 0 {
-			h.db.Model(&models.File{}).Where("user_id = ? AND logical_path = ?", user.ID, currentFolder).Count(&fileCount)
+			h.db.Model(&models.File{}).Where("user_id = ? AND logical_path = ? AND trashed_at IS NULL", user.ID, currentFolder).Count(&fileCount)
 		}
 
 		// If folder doesn't exist in either table, return 404
@@ -129,30 +130,12 @@ func (h *PageHandler) ShowFiles(w http.ResponseWriter, r *http.Request) {
 
 	// Get direct subfolders from Folders table (exclude deleted)
 	var folders []models.Folder
-	if currentFolder == "/" {
-		// Root level: get folders that don't contain additional slashes after the first one
-		h.db.Raw(`
-			SELECT * FROM folders
-			WHERE user_id = ?
-			AND folder_path LIKE '/%'
-			AND folder_path NOT LIKE '%/%/%'
-			AND LENGTH(folder_path) - LENGTH(REPLACE(folder_path, '/', '')) = 1
-			AND deleted_at IS NULL
-			AND trashed_at IS NULL
-			ORDER BY folder_path
-		`, user.ID).Scan(&folders)
-	} else {
-		// Subdirectory: get direct children only
-		h.db.Raw(`
-			SELECT * FROM folders
-			WHERE user_id = ?
-			AND folder_path LIKE ?
-			AND folder_path NOT LIKE ?
-			AND deleted_at IS NULL
-			AND trashed_at IS NULL
-			ORDER BY folder_path
-		`, user.ID, currentFolder+"/%", currentFolder+"/%/%").Scan(&folders)
-	}
+	folderCond, folderArgs := underFolder("folder_path", currentFolder)
+	h.db.Where("user_id = ? AND trashed_at IS NULL", user.ID).
+		Where(folderCond, folderArgs...).
+		Where("SUBSTR(folder_path, ?) NOT LIKE '%/%'", utf8.RuneCountInString(subtreePrefix(currentFolder))+1).
+		Order("folder_path").
+		Find(&folders)
 
 	// Also check for implicit folders (folders that only exist because files are in them)
 	// Exclude deleted files
@@ -160,10 +143,11 @@ func (h *PageHandler) ShowFiles(w http.ResponseWriter, r *http.Request) {
 		LogicalPath string
 	}
 	var implicitFolders []implicitFolderPath
+	fileCond, fileArgs := underFolder("logical_path", currentFolder)
 	h.db.Model(&models.File{}).
 		Select("DISTINCT logical_path").
-		Where("user_id = ? AND logical_path LIKE ? AND logical_path != ? AND trashed_at IS NULL",
-			user.ID, currentFolder+"/%", currentFolder).
+		Where("user_id = ? AND trashed_at IS NULL", user.ID).
+		Where(fileCond, fileArgs...).
 		Scan(&implicitFolders)
 
 	// Extract direct subfolder names

@@ -63,7 +63,7 @@ func setupTestAdminHandler(t *testing.T) (*AdminHandler, *gorm.DB, *scs.SessionM
 		t.Fatalf("Failed to open database: %v", err)
 	}
 
-	err = db.AutoMigrate(&models.User{}, &models.File{}, &models.Folder{})
+	err = db.AutoMigrate(&models.User{}, &models.File{}, &models.Folder{}, &models.UploadSession{}, &models.TranscodeJob{}, &models.ShareLink{}, &models.FolderShareLink{})
 	if err != nil {
 		t.Fatalf("Failed to migrate: %v", err)
 	}

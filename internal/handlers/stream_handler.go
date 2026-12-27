@@ -1,9 +1,6 @@
 package handlers
 
 import (
-	"errors"
-	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,8 +9,6 @@ import (
 
 	"github.com/agjmills/trove/internal/auth"
 	"github.com/agjmills/trove/internal/database/models"
-	"github.com/agjmills/trove/internal/logger"
-	"github.com/agjmills/trove/internal/storage"
 	"github.com/agjmills/trove/internal/transcode"
 )
 
@@ -44,70 +39,18 @@ func (h *FileHandler) Stream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := r.Context()
-
-	info, err := h.storage.Stat(ctx, file.VideoVariantPath)
-	if errors.Is(err, storage.ErrNotFound) {
-		http.Error(w, "Video variant not found in storage", http.StatusNotFound)
-		return
-	}
-	if err != nil {
-		logger.Error("failed to stat video variant", "error", err, "path", file.VideoVariantPath)
-		http.Error(w, "Failed to access video", http.StatusInternalServerError)
-		return
-	}
-	size := info.Size
-
+	// The variant of an already optimized video is the original upload, whose
+	// type was chosen by the uploader. Never serve it as anything but a video.
 	contentType := file.VideoVariantMime
-	if contentType == "" {
+	if !strings.HasPrefix(contentType, "video/") {
 		contentType = "video/mp4"
 	}
 
-	start, end, ranged := parseRangeHeader(r.Header.Get("Range"), size)
-
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Accept-Ranges", "bytes")
-
-	if ranged {
-		if start >= size {
-			// Requested range is not satisfiable.
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
-			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
-			return
-		}
-		length := end - start + 1
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
-		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
-		w.WriteHeader(http.StatusPartialContent)
-		if r.Method == http.MethodHead {
-			return
-		}
-		reader, err := h.storage.OpenRange(ctx, file.VideoVariantPath, start, length)
-		if err != nil {
-			logger.Error("failed to open video range", "error", err, "path", file.VideoVariantPath)
-			return
-		}
-		defer reader.Close() //nolint:errcheck
-		if _, err := io.Copy(w, reader); err != nil {
-			logger.Debug("error streaming video range", "error", err, "path", file.VideoVariantPath)
-		}
-		return
-	}
-
-	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodHead {
-		return
-	}
-	reader, err := h.storage.Open(ctx, file.VideoVariantPath)
-	if err != nil {
-		logger.Error("failed to open video", "error", err, "path", file.VideoVariantPath)
-		return
-	}
-	defer reader.Close() //nolint:errcheck
-	if _, err := io.Copy(w, reader); err != nil {
-		logger.Debug("error streaming video", "error", err, "path", file.VideoVariantPath)
-	}
+	serveObject(w, r, h.storage, objectResponse{
+		path:        file.VideoVariantPath,
+		contentType: contentType,
+		version:     file.VideoVariantPath,
+	})
 }
 
 // parseRangeHeader parses a single-range "Range" header of the form

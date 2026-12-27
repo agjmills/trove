@@ -3,16 +3,17 @@ title: Search & Tags
 weight: 5
 ---
 
-Trove has built-in full-text search across your file library, plus a tag system for manual organisation.
+Trove has built-in search across your file library, plus a tag system for manual organisation.
 
 ## Searching
 
 Click the search bar at the top of the file browser, or press `/` to focus it. Trove searches across:
 
 - File names
+- Folder paths
 - Tags attached to files
 
-Results are scoped to your own files — other users' files are never returned.
+File contents are not searched. Results are scoped to your own files — other users' files are never returned.
 
 ## Tags
 

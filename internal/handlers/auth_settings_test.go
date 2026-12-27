@@ -63,7 +63,7 @@ func createTestUser(t *testing.T, db *gorm.DB, username, email, password string)
 }
 
 func TestChangePassword_Success(t *testing.T) {
-	handler, db, _ := setupTestAuthHandler(t)
+	handler, db, sessionManager := setupTestAuthHandler(t)
 
 	// Create test user with password "oldpassword123"
 	user := createTestUser(t, db, "testuser", "test@example.com", "oldpassword123")
@@ -89,7 +89,7 @@ func TestChangePassword_Success(t *testing.T) {
 	w := httptest.NewRecorder()
 
 	// Call handler
-	handler.ChangePassword(w, req)
+	sessionManager.LoadAndSave(http.HandlerFunc(handler.ChangePassword)).ServeHTTP(w, req)
 
 	// Check response
 	if w.Code != http.StatusOK {
