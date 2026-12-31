@@ -1,20 +1,16 @@
-package handlers
+package services
 
 import (
-	"errors"
-
 	"gorm.io/gorm"
 
 	"github.com/agjmills/trove/internal/config"
 	"github.com/agjmills/trove/internal/database/models"
 )
 
-var errQuotaExceeded = errors.New("storage quota exceeded")
-
 // Storage accounting: every file counts its full size towards the quota, even
 // when deduplicated. A video variant counts once, however many files share it.
 
-// reserveQuota adds size to the user's usage, or returns errQuotaExceeded if it
+// reserveQuota adds size to the user's usage, or returns ErrQuotaExceeded if it
 // does not fit. It locks the user row until tx ends, which also serialises
 // deduplication lookups with permanent deletions (see lockUser).
 func reserveQuota(tx *gorm.DB, userID uint, size int64) error {
@@ -25,7 +21,7 @@ func reserveQuota(tx *gorm.DB, userID uint, size int64) error {
 		return result.Error
 	}
 	if result.RowsAffected == 0 {
-		return errQuotaExceeded
+		return ErrQuotaExceeded
 	}
 	return nil
 }

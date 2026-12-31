@@ -48,6 +48,13 @@ make psql           # Database console
 
 ## Architecture
 
+### Handlers and services
+
+- `internal/services` holds the business logic: uploads, files, folders, trash, share links and users. It knows nothing about HTTP. Services take plain values and return models or a `services.Error`, whose message is safe to show to users.
+- `internal/handlers` turns requests into service calls, and results into pages, redirects or JSON. Handlers do not query the database.
+
+Put new rules in a service, so that every interface (web pages now, an API later) follows them. Rules for adding files belong in `new_file.go`, which all upload methods share.
+
 ### File Storage Model
 
 Trove separates physical storage from logical organization:

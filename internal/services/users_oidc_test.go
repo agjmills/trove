@@ -1,4 +1,4 @@
-package handlers
+package services
 
 import (
 	"testing"
@@ -11,7 +11,7 @@ import (
 	"github.com/agjmills/trove/internal/oidc"
 )
 
-func setupOIDCHandler(t *testing.T) (*OIDCHandler, *gorm.DB) {
+func setupUserService(t *testing.T) (*UserService, *gorm.DB) {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	if err != nil {
@@ -25,7 +25,7 @@ func setupOIDCHandler(t *testing.T) (*OIDCHandler, *gorm.DB) {
 		OIDCAdminClaim:   "groups",
 		OIDCAdminValue:   "trove-admins",
 	}
-	h := &OIDCHandler{db: db, cfg: cfg}
+	h := NewUserService(db, cfg)
 	return h, db
 }
 
@@ -38,12 +38,12 @@ func makeClaims(subject, email, username string, isAdmin bool) oidc.Claims {
 	}
 }
 
-// --- findOrProvisionUser ---
+// --- FindOrProvisionOIDC ---
 
 func TestFindOrProvisionUser_NewUser(t *testing.T) {
-	h, db := setupOIDCHandler(t)
+	h, db := setupUserService(t)
 
-	user, err := h.findOrProvisionUser(makeClaims("sub-1", "alice@example.com", "alice", false))
+	user, err := h.FindOrProvisionOIDC(makeClaims("sub-1", "alice@example.com", "alice", false))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -70,9 +70,9 @@ func TestFindOrProvisionUser_NewUser(t *testing.T) {
 }
 
 func TestFindOrProvisionUser_FirstUserBecomesAdmin(t *testing.T) {
-	h, _ := setupOIDCHandler(t)
+	h, _ := setupUserService(t)
 
-	user, err := h.findOrProvisionUser(makeClaims("sub-1", "first@example.com", "first", false))
+	user, err := h.FindOrProvisionOIDC(makeClaims("sub-1", "first@example.com", "first", false))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -82,12 +82,12 @@ func TestFindOrProvisionUser_FirstUserBecomesAdmin(t *testing.T) {
 }
 
 func TestFindOrProvisionUser_SubsequentUsersNotAdmin(t *testing.T) {
-	h, db := setupOIDCHandler(t)
+	h, db := setupUserService(t)
 
 	// Seed one existing user so "first" logic doesn't apply
 	db.Create(&models.User{Username: "existing", Email: "existing@example.com", IdentityProvider: "internal"})
 
-	user, err := h.findOrProvisionUser(makeClaims("sub-2", "second@example.com", "second", false))
+	user, err := h.FindOrProvisionOIDC(makeClaims("sub-2", "second@example.com", "second", false))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -97,10 +97,10 @@ func TestFindOrProvisionUser_SubsequentUsersNotAdmin(t *testing.T) {
 }
 
 func TestFindOrProvisionUser_AdminClaimGrantsAdmin(t *testing.T) {
-	h, db := setupOIDCHandler(t)
+	h, db := setupUserService(t)
 	db.Create(&models.User{Username: "existing", Email: "existing@example.com", IdentityProvider: "internal"})
 
-	user, err := h.findOrProvisionUser(makeClaims("sub-3", "admin@example.com", "adminuser", true))
+	user, err := h.FindOrProvisionOIDC(makeClaims("sub-3", "admin@example.com", "adminuser", true))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -110,7 +110,7 @@ func TestFindOrProvisionUser_AdminClaimGrantsAdmin(t *testing.T) {
 }
 
 func TestFindOrProvisionUser_FastPathBySubject(t *testing.T) {
-	h, db := setupOIDCHandler(t)
+	h, db := setupUserService(t)
 
 	existing := &models.User{
 		Username:         "alice",
@@ -120,7 +120,7 @@ func TestFindOrProvisionUser_FastPathBySubject(t *testing.T) {
 	}
 	db.Create(existing)
 
-	user, err := h.findOrProvisionUser(makeClaims("sub-existing", "alice@example.com", "alice", false))
+	user, err := h.FindOrProvisionOIDC(makeClaims("sub-existing", "alice@example.com", "alice", false))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -138,7 +138,7 @@ func TestFindOrProvisionUser_FastPathBySubject(t *testing.T) {
 
 func TestFindOrProvisionUser_LinksOnFirstOIDCLogin(t *testing.T) {
 	// Admin switched user to OIDC but subject not yet set
-	h, db := setupOIDCHandler(t)
+	h, db := setupUserService(t)
 
 	pre := &models.User{
 		Username:         "bob",
@@ -148,7 +148,7 @@ func TestFindOrProvisionUser_LinksOnFirstOIDCLogin(t *testing.T) {
 	}
 	db.Create(pre)
 
-	user, err := h.findOrProvisionUser(makeClaims("sub-new", "bob@example.com", "bob", false))
+	user, err := h.FindOrProvisionOIDC(makeClaims("sub-new", "bob@example.com", "bob", false))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -169,7 +169,7 @@ func TestFindOrProvisionUser_LinksOnFirstOIDCLogin(t *testing.T) {
 
 func TestFindOrProvisionUser_LinksOnFirstOIDCLogin_CaseInsensitiveEmail(t *testing.T) {
 	// Authentik may return a differently-cased email than what is stored.
-	h, db := setupOIDCHandler(t)
+	h, db := setupUserService(t)
 
 	pre := &models.User{
 		Username:         "bob",
@@ -180,7 +180,7 @@ func TestFindOrProvisionUser_LinksOnFirstOIDCLogin_CaseInsensitiveEmail(t *testi
 	db.Create(pre)
 
 	// IdP returns uppercased email
-	user, err := h.findOrProvisionUser(makeClaims("sub-new", "BOB@EXAMPLE.COM", "bob", false))
+	user, err := h.FindOrProvisionOIDC(makeClaims("sub-new", "BOB@EXAMPLE.COM", "bob", false))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -202,7 +202,7 @@ func TestFindOrProvisionUser_InternalUserEmailBlocksOIDCProvision(t *testing.T) 
 	// An internal user owns carol@example.com. An OIDC login for the same email
 	// must NOT silently link to the internal account, and cannot auto-provision
 	// a duplicate email. The correct flow is: admin switches the user's IDP first.
-	h, db := setupOIDCHandler(t)
+	h, db := setupUserService(t)
 
 	db.Create(&models.User{
 		Username:         "carol",
@@ -211,7 +211,7 @@ func TestFindOrProvisionUser_InternalUserEmailBlocksOIDCProvision(t *testing.T) 
 		PasswordHash:     "somehash",
 	})
 
-	_, err := h.findOrProvisionUser(makeClaims("sub-carol", "carol@example.com", "carol", false))
+	_, err := h.FindOrProvisionOIDC(makeClaims("sub-carol", "carol@example.com", "carol", false))
 	if err == nil {
 		t.Error("expected error when OIDC email collides with an internal account; admin must switch IDP explicitly")
 	}
@@ -225,7 +225,7 @@ func TestFindOrProvisionUser_InternalUserEmailBlocksOIDCProvision(t *testing.T) 
 }
 
 func TestFindOrProvisionUser_AdminSyncOnReturningUser(t *testing.T) {
-	h, db := setupOIDCHandler(t)
+	h, db := setupUserService(t)
 
 	existing := &models.User{
 		Username:         "dave",
@@ -237,7 +237,7 @@ func TestFindOrProvisionUser_AdminSyncOnReturningUser(t *testing.T) {
 	db.Create(existing)
 
 	// Admin claim revoked
-	user, err := h.findOrProvisionUser(makeClaims("sub-dave", "dave@example.com", "dave", false))
+	user, err := h.FindOrProvisionOIDC(makeClaims("sub-dave", "dave@example.com", "dave", false))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -249,28 +249,37 @@ func TestFindOrProvisionUser_AdminSyncOnReturningUser(t *testing.T) {
 // --- uniqueUsername ---
 
 func TestUniqueUsername_NoCollision(t *testing.T) {
-	h, db := setupOIDCHandler(t)
-	result := h.uniqueUsername(db, "alice")
+	_, db := setupUserService(t)
+	result, err := uniqueUsername(db, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if result != "alice" {
 		t.Errorf("want alice, got %q", result)
 	}
 }
 
 func TestUniqueUsername_OneCollision(t *testing.T) {
-	h, db := setupOIDCHandler(t)
+	_, db := setupUserService(t)
 	db.Create(&models.User{Username: "alice", Email: "a@example.com", IdentityProvider: "internal"})
-	result := h.uniqueUsername(db, "alice")
+	result, err := uniqueUsername(db, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if result != "alice_2" {
 		t.Errorf("want alice_2, got %q", result)
 	}
 }
 
 func TestUniqueUsername_MultipleCollisions(t *testing.T) {
-	h, db := setupOIDCHandler(t)
+	_, db := setupUserService(t)
 	db.Create(&models.User{Username: "alice", Email: "a1@example.com", IdentityProvider: "internal"})
 	db.Create(&models.User{Username: "alice_2", Email: "a2@example.com", IdentityProvider: "internal"})
 	db.Create(&models.User{Username: "alice_3", Email: "a3@example.com", IdentityProvider: "internal"})
-	result := h.uniqueUsername(db, "alice")
+	result, err := uniqueUsername(db, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if result != "alice_4" {
 		t.Errorf("want alice_4, got %q", result)
 	}

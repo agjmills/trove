@@ -6,40 +6,34 @@ import (
 
 	"gorm.io/gorm"
 
-	"github.com/agjmills/trove/internal/auth"
 	"github.com/agjmills/trove/internal/config"
 	"github.com/agjmills/trove/internal/database/models"
+	"github.com/agjmills/trove/internal/services"
 )
 
 type SearchHandler struct {
-	db  *gorm.DB
-	cfg *config.Config
+	files *services.FileService
 }
 
-func NewSearchHandler(db *gorm.DB, cfg *config.Config) *SearchHandler {
-	return &SearchHandler{db: db, cfg: cfg}
+func NewSearchHandler(db *gorm.DB, _ *config.Config) *SearchHandler {
+	return &SearchHandler{files: services.NewFileService(db)}
 }
 
 // Search handles GET /search?q= — substring search over file names, folder paths and tags for the authenticated user.
 func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
-	user := auth.GetUser(r)
+	user := requireUser(w, r)
 	if user == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
 
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-
 	var results []models.File
 	if q != "" {
-		pattern := "%" + escapeSQLLike(strings.ToLower(q)) + "%"
-		h.db.Where(
-			`user_id = ? AND trashed_at IS NULL AND upload_status = 'completed'
-			AND (LOWER(filename) LIKE ? ESCAPE '\' OR LOWER(original_filename) LIKE ? ESCAPE '\'
-			     OR LOWER(logical_path) LIKE ? ESCAPE '\' OR LOWER(CAST(tags AS TEXT)) LIKE ? ESCAPE '\')`,
-			user.ID, pattern, pattern, pattern, pattern,
-		).Find(&results)
-		sortFilesByPathAndFilenameNaturally(results)
+		var err error
+		if results, err = h.files.Search(user.ID, q); err != nil {
+			writeError(w, err, "Internal server error")
+			return
+		}
 	}
 
 	if err := render(w, "search.html", map[string]any{

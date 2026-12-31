@@ -5,31 +5,14 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/go-chi/chi/v5"
-
-	"github.com/agjmills/trove/internal/auth"
-	"github.com/agjmills/trove/internal/database/models"
 	"github.com/agjmills/trove/internal/transcode"
 )
 
 // Stream serves the web-optimized video variant with HTTP Range support so
 // HTML5 players can seek. The original file remains available via /download.
 func (h *FileHandler) Stream(w http.ResponseWriter, r *http.Request) {
-	user := auth.GetUser(r)
-	if user == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	fileID := chi.URLParam(r, "id")
-	if fileID == "" {
-		http.Error(w, "File ID is required", http.StatusBadRequest)
-		return
-	}
-
-	var file models.File
-	if err := h.db.Where("id = ? AND user_id = ?", fileID, user.ID).First(&file).Error; err != nil {
-		http.Error(w, "File not found", http.StatusNotFound)
+	file := h.requestedFile(w, r)
+	if file == nil {
 		return
 	}
 

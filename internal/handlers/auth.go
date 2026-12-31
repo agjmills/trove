@@ -1,8 +1,8 @@
 package handlers
 
 import (
-	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -14,6 +14,7 @@ import (
 	"github.com/agjmills/trove/internal/database/models"
 	"github.com/agjmills/trove/internal/flash"
 	"github.com/agjmills/trove/internal/metrics"
+	"github.com/agjmills/trove/internal/services"
 )
 
 // isJSONRequest checks if the request expects JSON format.
@@ -24,15 +25,15 @@ func isJSONRequest(r *http.Request) bool {
 }
 
 type AuthHandler struct {
-	db             *gorm.DB
 	cfg            *config.Config
+	users          *services.UserService
 	sessionManager *scs.SessionManager
 }
 
 func NewAuthHandler(db *gorm.DB, cfg *config.Config, sessionManager *scs.SessionManager) *AuthHandler {
 	return &AuthHandler{
-		db:             db,
 		cfg:            cfg,
+		users:          services.NewUserService(db, cfg),
 		sessionManager: sessionManager,
 	}
 }
@@ -68,61 +69,32 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		req.Password = r.FormValue("password")
 	}
 
-	if req.Username == "" || req.Email == "" || req.Password == "" {
-		if isJSON {
-			http.Error(w, "All fields are required", http.StatusBadRequest)
-		} else {
-			if err := render(w, "register.html", map[string]any{
-				"Title":              "Register",
-				"Error":              "All fields are required",
-				"EnableRegistration": h.cfg.EnableRegistration,
-			}); err != nil {
-				http.Error(w, "Internal server error", http.StatusInternalServerError)
-			}
-		}
-		return
-	}
-
-	var existing models.User
-	if err := h.db.Where("username = ? OR email = ?", req.Username, req.Email).First(&existing).Error; err == nil {
-		metrics.RecordRegistration(false)
-		http.Error(w, "Username or email already exists", http.StatusConflict)
-		return
-	}
-
-	passwordHash, err := auth.HashPassword(req.Password, h.cfg.BcryptCost)
+	user, err := h.users.Register(services.NewUser{
+		Username: req.Username,
+		Email:    req.Email,
+		Password: req.Password,
+	})
 	if err != nil {
-		http.Error(w, "Failed to hash password", http.StatusInternalServerError)
-		return
-	}
-
-	user := models.User{
-		Username:     req.Username,
-		Email:        req.Email,
-		PasswordHash: passwordHash,
-		StorageQuota: h.cfg.DefaultUserQuota,
-	}
-
-	// Use a serializable transaction to atomically check count and create user.
-	// This prevents race condition where multiple concurrent registrations
-	// could all see zero users and all become admins.
-	// SERIALIZABLE isolation works on both SQLite and PostgreSQL.
-	err = h.db.Transaction(func(tx *gorm.DB) error {
-		var userCount int64
-		if err := tx.Model(&models.User{}).Count(&userCount).Error; err != nil {
-			return err
+		invalid := services.KindOf(err) == services.KindInvalid
+		if !invalid {
+			metrics.RecordRegistration(false)
 		}
-		user.IsAdmin = userCount == 0
-		return tx.Create(&user).Error
-	}, &sql.TxOptions{Isolation: sql.LevelSerializable})
-	if err != nil {
-		metrics.RecordRegistration(false)
-		http.Error(w, "Failed to create user", http.StatusInternalServerError)
+		if isJSON || !invalid {
+			writeError(w, err, "Failed to create user")
+			return
+		}
+		if err := render(w, "register.html", map[string]any{
+			"Title":              "Register",
+			"Error":              errorMessage(err, ""),
+			"EnableRegistration": h.cfg.EnableRegistration,
+		}); err != nil {
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+		}
 		return
 	}
 
 	// Create session using scs
-	if err := auth.StartSession(r.Context(), h.sessionManager, &user); err != nil {
+	if err := auth.StartSession(r.Context(), h.sessionManager, user); err != nil {
 		http.Error(w, "Failed to create session", http.StatusInternalServerError)
 		return
 	}
@@ -154,43 +126,26 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		req.Password = r.FormValue("password")
 	}
 
-	var user models.User
-	if err := h.db.Where("username = ?", req.Username).First(&user).Error; err != nil {
+	user, err := h.users.Authenticate(req.Username, req.Password)
+	if err != nil {
 		metrics.RecordLogin(false)
-		if isJSON {
-			http.Error(w, "Invalid credentials", http.StatusUnauthorized)
-		} else {
-			if err := render(w, "login.html", map[string]any{
-				"Title":              "Login",
-				"Error":              "Invalid credentials",
-				"EnableRegistration": h.cfg.EnableRegistration,
-				"OIDCEnabled":        h.cfg.OIDCEnabled,
-			}); err != nil {
-				http.Error(w, "Internal server error", http.StatusInternalServerError)
-			}
+		if isJSON || !errors.Is(err, services.ErrInvalidCredentials) {
+			writeError(w, err, "Internal server error")
+			return
 		}
-		return
-	}
-
-	if !auth.VerifyPassword(user.PasswordHash, req.Password) {
-		metrics.RecordLogin(false)
-		if isJSON {
-			http.Error(w, "Invalid credentials", http.StatusUnauthorized)
-		} else {
-			if err := render(w, "login.html", map[string]any{
-				"Title":              "Login",
-				"Error":              "Invalid credentials",
-				"EnableRegistration": h.cfg.EnableRegistration,
-				"OIDCEnabled":        h.cfg.OIDCEnabled,
-			}); err != nil {
-				http.Error(w, "Internal server error", http.StatusInternalServerError)
-			}
+		if err := render(w, "login.html", map[string]any{
+			"Title":              "Login",
+			"Error":              errorMessage(err, ""),
+			"EnableRegistration": h.cfg.EnableRegistration,
+			"OIDCEnabled":        h.cfg.OIDCEnabled,
+		}); err != nil {
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
 		}
 		return
 	}
 
 	// Create session using scs
-	if err := auth.StartSession(r.Context(), h.sessionManager, &user); err != nil {
+	if err := auth.StartSession(r.Context(), h.sessionManager, user); err != nil {
 		http.Error(w, "Failed to create session", http.StatusInternalServerError)
 		return
 	}
@@ -269,12 +224,18 @@ func (h *AuthHandler) ShowSettings(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
+	renderSettings(w, user, "", "")
+}
 
+// renderSettings shows the settings page, with a success or error message if set.
+func renderSettings(w http.ResponseWriter, user *models.User, success, failure string) {
 	if err := render(w, "settings.html", map[string]any{
 		"Title":      "Settings",
 		"User":       user,
 		"FullWidth":  true,
 		"IsOIDCUser": user.IdentityProvider == "oidc",
+		"Success":    success,
+		"Error":      failure,
 	}); err != nil {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 	}
@@ -298,26 +259,7 @@ func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// OIDC users have no password; block the endpoint entirely.
-	if user.IdentityProvider == "oidc" {
-		if isJSON {
-			http.Error(w, "Password changes are not available for SSO accounts", http.StatusForbidden)
-		} else {
-			if err := render(w, "settings.html", map[string]any{
-				"Title":      "Settings",
-				"User":       user,
-				"FullWidth":  true,
-				"IsOIDCUser": true,
-				"Error":      "Password changes are not available for SSO accounts.",
-			}); err != nil {
-				http.Error(w, "Internal server error", http.StatusInternalServerError)
-			}
-		}
-		return
-	}
-
 	var req ChangePasswordRequest
-
 	if isJSON {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "Invalid request", http.StatusBadRequest)
@@ -329,129 +271,28 @@ func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		req.ConfirmPassword = r.FormValue("confirm_password")
 	}
 
-	// Validate input
-	if req.CurrentPassword == "" || req.NewPassword == "" || req.ConfirmPassword == "" {
-		if isJSON {
-			http.Error(w, "All fields are required", http.StatusBadRequest)
-		} else {
-			if err := render(w, "settings.html", map[string]any{
-				"Title":     "Settings",
-				"User":      user,
-				"Error":     "All fields are required",
-				"FullWidth": true,
-			}); err != nil {
-				http.Error(w, "Internal server error", http.StatusInternalServerError)
-			}
-		}
-		return
-	}
-
-	if req.NewPassword != req.ConfirmPassword {
-		if isJSON {
-			http.Error(w, "New passwords do not match", http.StatusBadRequest)
-		} else {
-			if err := render(w, "settings.html", map[string]any{
-				"Title":     "Settings",
-				"User":      user,
-				"Error":     "New passwords do not match",
-				"FullWidth": true,
-			}); err != nil {
-				http.Error(w, "Internal server error", http.StatusInternalServerError)
-			}
-		}
-		return
-	}
-
-	if len(req.NewPassword) < 8 {
-		if isJSON {
-			http.Error(w, "New password must be at least 8 characters", http.StatusBadRequest)
-		} else {
-			if err := render(w, "settings.html", map[string]any{
-				"Title":     "Settings",
-				"User":      user,
-				"Error":     "New password must be at least 8 characters",
-				"FullWidth": true,
-			}); err != nil {
-				http.Error(w, "Internal server error", http.StatusInternalServerError)
-			}
-		}
-		return
-	}
-
-	if len(req.NewPassword) > 72 {
-		if isJSON {
-			http.Error(w, "New password must be at most 72 characters", http.StatusBadRequest)
-		} else {
-			if err := render(w, "settings.html", map[string]any{
-				"Title":     "Settings",
-				"User":      user,
-				"Error":     "New password must be at most 72 characters",
-				"FullWidth": true,
-			}); err != nil {
-				http.Error(w, "Internal server error", http.StatusInternalServerError)
-			}
-		}
-		return
-	}
-
-	// Fetch full user from database to get password hash
-	var dbUser models.User
-	if err := h.db.First(&dbUser, user.ID).Error; err != nil {
-		http.Error(w, "User not found", http.StatusInternalServerError)
-		return
-	}
-
-	// Verify current password
-	if !auth.VerifyPassword(dbUser.PasswordHash, req.CurrentPassword) {
-		if isJSON {
-			http.Error(w, "Current password is incorrect", http.StatusUnauthorized)
-		} else {
-			if err := render(w, "settings.html", map[string]any{
-				"Title":     "Settings",
-				"User":      user,
-				"Error":     "Current password is incorrect",
-				"FullWidth": true,
-			}); err != nil {
-				http.Error(w, "Internal server error", http.StatusInternalServerError)
-			}
-		}
-		return
-	}
-
-	// Hash new password
-	newPasswordHash, err := auth.HashPassword(req.NewPassword, h.cfg.BcryptCost)
+	updated, err := h.users.ChangePassword(user, req.CurrentPassword, req.NewPassword, req.ConfirmPassword)
 	if err != nil {
-		http.Error(w, "Failed to hash new password", http.StatusInternalServerError)
+		if isJSON || services.KindOf(err) == services.KindInternal {
+			writeError(w, err, "Failed to update password")
+		} else {
+			renderSettings(w, user, "", errorMessage(err, ""))
+		}
 		return
 	}
 
-	// Update the password and invalidate every existing session, then log this
-	// one back in so only the user's other sessions are signed out.
-	sessionVersion := dbUser.SessionVersion + 1
-	if err := h.db.Model(&dbUser).Updates(map[string]any{
-		"password_hash":   newPasswordHash,
-		"session_version": sessionVersion,
-	}).Error; err != nil {
-		http.Error(w, "Failed to update password", http.StatusInternalServerError)
-		return
-	}
-	dbUser.SessionVersion = sessionVersion
-	if err := auth.StartSession(r.Context(), h.sessionManager, &dbUser); err != nil {
+	// The change invalidated every session. Log this one back in, so only the
+	// user's other sessions are signed out.
+	if err := auth.StartSession(r.Context(), h.sessionManager, updated); err != nil {
 		http.Error(w, "Password changed, but your session could not be renewed. Please log in again.", http.StatusInternalServerError)
 		return
 	}
 
+	const message = "Password changed successfully"
 	if isJSON {
 		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]string{"message": "Password changed successfully"})
+		_ = json.NewEncoder(w).Encode(map[string]string{"message": message})
 	} else {
-		if err := render(w, "settings.html", map[string]any{
-			"Title":     "Settings",
-			"User":      user,
-			"Success":   "Password changed successfully",
-			"FullWidth": true,
-		}); err != nil {
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-		}
+		renderSettings(w, user, message, "")
 	}
 }

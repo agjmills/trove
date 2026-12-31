@@ -28,6 +28,7 @@ import (
 	"github.com/agjmills/trove/internal/database/models"
 	"github.com/agjmills/trove/internal/handlers"
 	"github.com/agjmills/trove/internal/middleware"
+	"github.com/agjmills/trove/internal/services"
 	"github.com/agjmills/trove/internal/storage"
 )
 
@@ -571,7 +572,7 @@ func TestRegressionRecalculateStorageUsage(t *testing.T) {
 		app.must(app.db.Create(&file).Error)
 	}
 	app.must(app.db.Model(&app.user).Update("storage_used", 99999).Error)
-	app.must(handlers.RecalculateStorageUsage(app.db))
+	app.must(services.RecalculateStorageUsage(app.db))
 	if used := app.storageUsed(); used != 1210 {
 		t.Errorf("used = %d, want 1210", used)
 	}
@@ -727,7 +728,7 @@ func TestRegressionDeletedUser(t *testing.T) {
 	user, variant = seed()
 	app.must(app.db.Where("user_id = ?", user.ID).Delete(&models.File{}).Error)
 	app.must(app.db.Delete(&user).Error)
-	app.must(handlers.PurgeDeletedUsers(t.Context(), app.db, app.storage))
+	app.must(services.PurgeDeletedUsers(t.Context(), app.db, app.storage))
 	if !gone(variant) {
 		t.Error("video variant of a previously deleted user is left in storage")
 	}
