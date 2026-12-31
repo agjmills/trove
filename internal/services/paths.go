@@ -1,6 +1,8 @@
-package handlers
+package services
 
 import (
+	"path"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
@@ -8,6 +10,77 @@ import (
 
 	"github.com/agjmills/trove/internal/database/models"
 )
+
+// SanitizeFolderPath cleans and validates a folder path
+func SanitizeFolderPath(folder string) string {
+	if folder == "" {
+		return "/"
+	}
+
+	// Clean the folder (removes .., ., trailing slashes)
+	folder = filepath.Clean("/" + folder)
+
+	// Ensure it starts with /
+	if !strings.HasPrefix(folder, "/") {
+		folder = "/" + folder
+	}
+
+	// Don't allow going above root
+	if folder == "." || folder == ".." {
+		return "/"
+	}
+
+	return folder
+}
+
+// normalizeLogicalPath validates and normalizes a logical path to prevent
+// directory traversal attacks. It returns an empty string if the path is invalid.
+// Uses path.Clean (not filepath.Clean) for consistent cross-platform behavior
+// since these are web paths using forward slashes, not OS filesystem paths.
+func normalizeLogicalPath(p string) string {
+	// Default to root if empty
+	if p == "" {
+		return "/"
+	}
+
+	// Replace backslashes with forward slashes for consistency
+	p = strings.ReplaceAll(p, "\\", "/")
+
+	// Use path.Clean (not filepath.Clean) to normalize the path.
+	// path.Clean always uses forward slashes and provides consistent behavior
+	// across platforms, which is appropriate for web/logical paths.
+	cleanPath := path.Clean(p)
+
+	// Reject paths that try to escape root (start with .. or resolve to ..)
+	if cleanPath == ".." || strings.HasPrefix(cleanPath, "../") {
+		return ""
+	}
+
+	// Ensure path starts with /
+	if !strings.HasPrefix(cleanPath, "/") {
+		cleanPath = "/" + cleanPath
+	}
+
+	// Reject paths containing null bytes
+	if strings.ContainsRune(cleanPath, 0) {
+		return ""
+	}
+
+	return cleanPath
+}
+
+// escapeSQLLike escapes special characters in a string for use in SQL LIKE patterns.
+// It escapes the backslash itself, percent signs, and underscores to prevent
+// them from being interpreted as SQL wildcards.
+func escapeSQLLike(s string) string {
+	replacer := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return replacer.Replace(s)
+}
+
+// JoinFolder returns the path of the folder called name inside parent.
+func JoinFolder(parent, name string) string {
+	return subtreePrefix(parent) + name
+}
 
 // subtreePrefix returns the prefix shared by every path below folder.
 func subtreePrefix(folder string) string {

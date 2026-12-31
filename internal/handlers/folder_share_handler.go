@@ -1,32 +1,37 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"path"
 	"strconv"
-	"strings"
-	"time"
 
 	"github.com/alexedwards/scs/v2"
 	"github.com/go-chi/chi/v5"
 	"gorm.io/gorm"
 
-	"github.com/agjmills/trove/internal/auth"
 	"github.com/agjmills/trove/internal/database/models"
 	"github.com/agjmills/trove/internal/flash"
+	"github.com/agjmills/trove/internal/services"
 	"github.com/agjmills/trove/internal/storage"
 )
 
 // FolderShareHandler handles folder share link creation, revocation, and public access.
 type FolderShareHandler struct {
-	db             *gorm.DB
+	shares         *services.ShareService
+	folders        *services.FolderService
 	storage        storage.StorageBackend
 	sessionManager *scs.SessionManager
 }
 
 func NewFolderShareHandler(db *gorm.DB, storageService storage.StorageBackend, sessionManager *scs.SessionManager) *FolderShareHandler {
-	return &FolderShareHandler{db: db, storage: storageService, sessionManager: sessionManager}
+	return &FolderShareHandler{
+		shares:         services.NewShareService(db),
+		folders:        services.NewFolderService(db),
+		storage:        storageService,
+		sessionManager: sessionManager,
+	}
 }
 
 // folderShareSessionKey returns the session key used to track that a folder share token has been unlocked.
@@ -34,49 +39,9 @@ func folderShareSessionKey(token string) string {
 	return "fsl_" + token
 }
 
-// lookupValidFolderLink fetches and validates a folder share link by token.
-// Writes a 404 response and returns nil if the token is invalid or expired.
-func (h *FolderShareHandler) lookupValidFolderLink(w http.ResponseWriter, token string) *models.FolderShareLink {
-	var link models.FolderShareLink
-	if err := h.db.Where("token = ?", token).First(&link).Error; err != nil {
-		http.Error(w, "404 page not found", http.StatusNotFound)
-		return nil
-	}
-	if link.ExpiresAt != nil && time.Now().After(*link.ExpiresAt) {
-		http.Error(w, "404 page not found", http.StatusNotFound)
-		return nil
-	}
-	return &link
-}
-
-// consumeFolderUse atomically increments the use counter, respecting MaxUses.
-func (h *FolderShareHandler) consumeFolderUse(link *models.FolderShareLink) bool {
-	if link.MaxUses != nil {
-		result := h.db.Model(link).
-			Where("uses < ?", *link.MaxUses).
-			Update("uses", gorm.Expr("uses + 1"))
-		return result.Error == nil && result.RowsAffected > 0
-	}
-	h.db.Model(link).Update("uses", gorm.Expr("uses + 1")) //nolint:errcheck
-	return true
-}
-
 // isUnlocked reports whether the current session has unlocked this folder share token.
 func (h *FolderShareHandler) isUnlocked(r *http.Request, token string) bool {
 	return h.sessionManager.GetBool(r.Context(), folderShareSessionKey(token))
-}
-
-// folderFiles returns all non-deleted, completed files owned by the share user
-// that live directly in or under the shared folder path.
-func (h *FolderShareHandler) folderFiles(link *models.FolderShareLink) ([]models.File, error) {
-	var files []models.File
-	cond, args := inFolder("logical_path", link.FolderPath)
-	err := h.db.
-		Where("user_id = ? AND trashed_at IS NULL AND upload_status = 'completed'", link.UserID).
-		Where(cond, args...).
-		Find(&files).Error
-	sortFilesByPathAndFilenameNaturally(files)
-	return files, err
 }
 
 // showFolderPasswordForm renders the password entry form for a protected folder share.
@@ -91,40 +56,26 @@ func (h *FolderShareHandler) showFolderPasswordForm(w http.ResponseWriter, token
 	}
 }
 
-// FileEntry pairs a File with its display path relative to the shared folder root.
-type FileEntry struct {
-	models.File
-	RelativePath string // empty if file is directly in the shared folder
+func folderDisplayName(folder string) string {
+	if folder == "/" {
+		return "Root"
+	}
+	return path.Base(folder)
 }
 
 // renderFolderListing renders the public folder view with all accessible files.
-func (h *FolderShareHandler) renderFolderListing(w http.ResponseWriter, _ *http.Request, link *models.FolderShareLink) {
-	files, err := h.folderFiles(link)
+func (h *FolderShareHandler) renderFolderListing(w http.ResponseWriter, link *models.FolderShareLink) {
+	files, err := h.shares.FilesInFolderLink(link)
 	if err != nil {
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		writeError(w, err, "Internal server error")
 		return
 	}
-
-	folderName := path.Base(link.FolderPath)
-	if link.FolderPath == "/" {
-		folderName = "Root"
-	}
-
-	prefix := subtreePrefix(link.FolderPath)
-	entries := make([]FileEntry, 0, len(files))
-	for _, f := range files {
-		rel := ""
-		if f.LogicalPath != link.FolderPath {
-			rel = strings.TrimPrefix(f.LogicalPath, prefix)
-		}
-		entries = append(entries, FileEntry{File: f, RelativePath: rel})
-	}
-
+	folderName := folderDisplayName(link.FolderPath)
 	if err := render(w, "folder_share_view.html", map[string]any{
 		"Title":      folderName + " — Shared Folder",
 		"Token":      link.Token,
 		"FolderName": folderName,
-		"Files":      entries,
+		"Files":      files,
 	}); err != nil {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 	}
@@ -132,43 +83,34 @@ func (h *FolderShareHandler) renderFolderListing(w http.ResponseWriter, _ *http.
 
 // ShowFolderShareManagement handles GET /folders/view — share management for a folder (auth required).
 func (h *FolderShareHandler) ShowFolderShareManagement(w http.ResponseWriter, r *http.Request) {
-	user := auth.GetUser(r)
+	user := requireUser(w, r)
 	if user == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	folderPath := services.SanitizeFolderPath(r.URL.Query().Get("path"))
+	exists, err := h.folders.Exists(user.ID, folderPath)
+	if err != nil {
+		writeError(w, err, "Internal server error")
+		return
+	}
+	if !exists {
+		http.NotFound(w, r)
+		return
+	}
+	shareLinks, err := h.shares.FolderLinks(user.ID, folderPath)
+	if err != nil {
+		writeError(w, err, "Internal server error")
 		return
 	}
 
-	folderPath := sanitizeFolderPath(r.URL.Query().Get("path"))
-
-	// Root is always valid; other folders must exist
-	if folderPath != "/" {
-		var folderCount, fileCount int64
-		h.db.Model(&models.Folder{}).Where("user_id = ? AND folder_path = ? AND trashed_at IS NULL", user.ID, folderPath).Count(&folderCount)
-		h.db.Model(&models.File{}).Where("user_id = ? AND logical_path = ? AND trashed_at IS NULL", user.ID, folderPath).Count(&fileCount)
-		if folderCount == 0 && fileCount == 0 {
-			http.NotFound(w, r)
-			return
-		}
-	}
-
-	var shareLinks []models.FolderShareLink
-	h.db.Where("folder_path = ? AND user_id = ?", folderPath, user.ID).
-		Order("created_at DESC").
-		Find(&shareLinks)
-
-	folderName := path.Base(folderPath)
-	if folderPath == "/" {
-		folderName = "Root"
-	}
-
-	flashMsg := flash.Get(w, r)
+	folderName := folderDisplayName(folderPath)
 	if err := render(w, "folder_view.html", map[string]any{
 		"Title":      folderName + " — Sharing",
 		"User":       user,
 		"FolderPath": folderPath,
 		"FolderName": folderName,
 		"ShareLinks": shareLinks,
-		"Flash":      flashMsg,
+		"Flash":      flash.Get(w, r),
 	}); err != nil {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 	}
@@ -176,198 +118,115 @@ func (h *FolderShareHandler) ShowFolderShareManagement(w http.ResponseWriter, r 
 
 // CreateFolderShareLink handles POST /folders/share.
 func (h *FolderShareHandler) CreateFolderShareLink(w http.ResponseWriter, r *http.Request) {
-	user := auth.GetUser(r)
+	user := requireUser(w, r)
 	if user == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-
-	folderPath := sanitizeFolderPath(r.FormValue("folder_path"))
-
-	if folderPath != "/" {
-		var folderCount, fileCount int64
-		h.db.Model(&models.Folder{}).Where("user_id = ? AND folder_path = ? AND trashed_at IS NULL", user.ID, folderPath).Count(&folderCount)
-		h.db.Model(&models.File{}).Where("user_id = ? AND logical_path = ? AND trashed_at IS NULL", user.ID, folderPath).Count(&fileCount)
-		if folderCount == 0 && fileCount == 0 {
-			http.NotFound(w, r)
-			return
-		}
+	options, ok := linkOptions(w, r)
+	if !ok {
+		return
 	}
-
-	var expiresAt *time.Time
-	if v := strings.TrimSpace(r.FormValue("expires_at")); v != "" {
-		t, err := time.Parse("2006-01-02", v)
-		if err != nil {
-			http.Error(w, "Invalid expiry date (use YYYY-MM-DD)", http.StatusBadRequest)
-			return
-		}
-		endOfDay := time.Date(t.Year(), t.Month(), t.Day(), 23, 59, 59, 0, time.UTC)
-		expiresAt = &endOfDay
-	}
-
-	var maxUses *int
-	if v := strings.TrimSpace(r.FormValue("max_uses")); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 {
-			http.Error(w, "max_uses must be a positive integer", http.StatusBadRequest)
-			return
-		}
-		maxUses = &n
-	}
-
-	var passwordHash *string
-	if v := r.FormValue("password"); v != "" {
-		ph, err := auth.HashPassword(v, 10)
-		if err != nil {
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-			return
-		}
-		passwordHash = &ph
-	}
-
-	token, err := generateToken()
+	link, err := h.shares.ShareFolder(user.ID, services.SanitizeFolderPath(r.FormValue("folder_path")), options)
 	if err != nil {
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		writeError(w, err, "Internal server error")
 		return
 	}
-
-	link := models.FolderShareLink{
-		Token:        token,
-		FolderPath:   folderPath,
-		UserID:       user.ID,
-		ExpiresAt:    expiresAt,
-		MaxUses:      maxUses,
-		PasswordHash: passwordHash,
-	}
-	if err := h.db.Create(&link).Error; err != nil {
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-
 	flash.Success(w, "Folder share link created.")
-	http.Redirect(w, r, "/folders/view?path="+url.QueryEscape(folderPath), http.StatusSeeOther)
+	http.Redirect(w, r, "/folders/view?path="+url.QueryEscape(link.FolderPath), http.StatusSeeOther)
 }
 
 // RevokeFolderShareLink handles POST /f/{token}/revoke — only the owner may revoke.
 func (h *FolderShareHandler) RevokeFolderShareLink(w http.ResponseWriter, r *http.Request) {
-	user := auth.GetUser(r)
+	user := requireUser(w, r)
 	if user == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-
-	token := chi.URLParam(r, "token")
-
-	var link models.FolderShareLink
-	if err := h.db.Where("token = ? AND user_id = ?", token, user.ID).First(&link).Error; err != nil {
-		http.NotFound(w, r)
+	link, err := h.shares.RevokeFolderLink(user.ID, chi.URLParam(r, "token"))
+	if err != nil {
+		writeError(w, err, "Internal server error")
 		return
 	}
-
-	if err := h.db.Delete(&link).Error; err != nil {
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-
 	flash.Success(w, "Share link revoked.")
 	http.Redirect(w, r, "/folders/view?path="+url.QueryEscape(link.FolderPath), http.StatusSeeOther)
 }
 
 // AccessFolderShareLink handles GET /f/{token} — public endpoint.
 func (h *FolderShareHandler) AccessFolderShareLink(w http.ResponseWriter, r *http.Request) {
-	token := chi.URLParam(r, "token")
-	link := h.lookupValidFolderLink(w, token)
-	if link == nil {
+	link, err := h.shares.FolderLink(chi.URLParam(r, "token"))
+	if err != nil {
+		writeError(w, err, "Internal server error")
 		return
 	}
 
+	// Restricted links count one use per session
+	restricted := link.PasswordHash != nil || link.MaxUses != nil
+	if restricted && h.isUnlocked(r, link.Token) {
+		h.renderFolderListing(w, link)
+		return
+	}
 	if link.PasswordHash != nil {
-		if !h.isUnlocked(r, token) {
-			h.showFolderPasswordForm(w, token, path.Base(link.FolderPath), "")
-			return
-		}
-		// Already unlocked via session — render without consuming another use.
-		h.renderFolderListing(w, r, link)
+		h.showFolderPasswordForm(w, link.Token, path.Base(link.FolderPath), "")
 		return
 	}
 
-	if link.MaxUses != nil && h.isUnlocked(r, token) {
-		h.renderFolderListing(w, r, link)
+	if err := h.shares.UseFolderLink(link, ""); err != nil {
+		writeError(w, err, "Internal server error")
 		return
 	}
-
-	if !h.consumeFolderUse(link) {
-		http.NotFound(w, r)
-		return
+	if restricted {
+		h.sessionManager.Put(r.Context(), folderShareSessionKey(link.Token), true)
 	}
-	if link.MaxUses != nil {
-		h.sessionManager.Put(r.Context(), folderShareSessionKey(token), true)
-	}
-
-	h.renderFolderListing(w, r, link)
+	h.renderFolderListing(w, link)
 }
 
 // VerifyFolderSharePassword handles POST /f/{token} — validates password, unlocks via session.
 func (h *FolderShareHandler) VerifyFolderSharePassword(w http.ResponseWriter, r *http.Request) {
-	token := chi.URLParam(r, "token")
-	link := h.lookupValidFolderLink(w, token)
-	if link == nil {
+	link, err := h.shares.FolderLink(chi.URLParam(r, "token"))
+	if err != nil {
+		writeError(w, err, "Internal server error")
 		return
 	}
 
-	if link.PasswordHash == nil {
-		http.Redirect(w, r, "/f/"+token, http.StatusSeeOther)
-		return
+	if link.PasswordHash != nil {
+		err := h.shares.UseFolderLink(link, r.FormValue("password"))
+		if errors.Is(err, services.ErrWrongPassword) {
+			h.showFolderPasswordForm(w, link.Token, path.Base(link.FolderPath), errorMessage(err, ""))
+			return
+		}
+		if err != nil {
+			writeError(w, err, "Internal server error")
+			return
+		}
+		h.sessionManager.Put(r.Context(), folderShareSessionKey(link.Token), true)
 	}
-
-	folderName := path.Base(link.FolderPath)
-	password := r.FormValue("password")
-	if !auth.VerifyPassword(*link.PasswordHash, password) {
-		h.showFolderPasswordForm(w, token, folderName, "Incorrect password. Please try again.")
-		return
-	}
-
-	if !h.consumeFolderUse(link) {
-		http.NotFound(w, r)
-		return
-	}
-
-	h.sessionManager.Put(r.Context(), folderShareSessionKey(token), true)
-	http.Redirect(w, r, "/f/"+token, http.StatusSeeOther)
+	http.Redirect(w, r, "/f/"+link.Token, http.StatusSeeOther)
 }
 
 // DownloadSharedFolderFile handles GET /f/{token}/files/{id} — public file download.
 func (h *FolderShareHandler) DownloadSharedFolderFile(w http.ResponseWriter, r *http.Request) {
-	token := chi.URLParam(r, "token")
-	link := h.lookupValidFolderLink(w, token)
-	if link == nil {
+	link, err := h.shares.FolderLink(chi.URLParam(r, "token"))
+	if err != nil {
+		writeError(w, err, "Internal server error")
 		return
 	}
 
 	// Opening the listing is what uses up a limited link, so downloads need a
 	// session that has done so.
-	if (link.PasswordHash != nil || link.MaxUses != nil) && !h.isUnlocked(r, token) {
-		http.Redirect(w, r, "/f/"+token, http.StatusSeeOther)
+	if (link.PasswordHash != nil || link.MaxUses != nil) && !h.isUnlocked(r, link.Token) {
+		http.Redirect(w, r, "/f/"+link.Token, http.StatusSeeOther)
 		return
 	}
 
-	fileID, err := strconv.ParseUint(chi.URLParam(r, "id"), 10, 64)
+	fileID, err := strconv.ParseUint(chi.URLParam(r, "id"), 10, 63)
 	if err != nil {
 		http.Error(w, "Invalid file ID", http.StatusBadRequest)
 		return
 	}
-
-	// Verify the file belongs to the share owner and lives within the shared folder.
-	var file models.File
-	cond, args := inFolder("logical_path", link.FolderPath)
-	if err := h.db.
-		Where("id = ? AND user_id = ? AND trashed_at IS NULL AND upload_status = 'completed'", fileID, link.UserID).
-		Where(cond, args...).
-		First(&file).Error; err != nil {
-		http.NotFound(w, r)
+	file, err := h.shares.FileInFolderLink(link, uint(fileID))
+	if err != nil {
+		writeError(w, err, "Internal server error")
 		return
 	}
-
 	serveObject(w, r, h.storage, objectResponse{
 		path:        file.StoragePath,
 		contentType: file.MimeType,

@@ -2,183 +2,77 @@ package handlers
 
 import (
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
-	"github.com/maruel/natural"
 	"gorm.io/gorm"
 
 	"github.com/agjmills/trove/internal/auth"
 	"github.com/agjmills/trove/internal/config"
-	"github.com/agjmills/trove/internal/database/models"
 	"github.com/agjmills/trove/internal/flash"
+	"github.com/agjmills/trove/internal/services"
 )
 
 type PageHandler struct {
-	db  *gorm.DB
-	cfg *config.Config
+	cfg     *config.Config
+	files   *services.FileService
+	folders *services.FolderService
 }
 
 // NewPageHandler returns a PageHandler initialized with the given GORM database handle and application configuration.
 func NewPageHandler(db *gorm.DB, cfg *config.Config) *PageHandler {
-	return &PageHandler{db: db, cfg: cfg}
-}
-
-func naturalLessInsensitive(a, b string) bool {
-	aLower := strings.ToLower(a)
-	bLower := strings.ToLower(b)
-
-	if aLower == bLower {
-		return a < b
+	return &PageHandler{
+		cfg:     cfg,
+		files:   services.NewFileService(db),
+		folders: services.NewFolderService(db),
 	}
-	return natural.Less(aLower, bLower)
-}
-
-func sortStringsNaturally(values []string) {
-	sort.SliceStable(values, func(i, j int) bool {
-		return naturalLessInsensitive(values[i], values[j])
-	})
-}
-
-func sortFilesByFilenameNaturally(files []models.File) {
-	sort.SliceStable(files, func(i, j int) bool {
-		if files[i].Filename == files[j].Filename {
-			return files[i].ID < files[j].ID
-		}
-		return naturalLessInsensitive(files[i].Filename, files[j].Filename)
-	})
-}
-
-func sortFilesByPathAndFilenameNaturally(files []models.File) {
-	sort.SliceStable(files, func(i, j int) bool {
-		if files[i].LogicalPath != files[j].LogicalPath {
-			return naturalLessInsensitive(files[i].LogicalPath, files[j].LogicalPath)
-		}
-		if files[i].Filename != files[j].Filename {
-			return naturalLessInsensitive(files[i].Filename, files[j].Filename)
-		}
-		return files[i].ID < files[j].ID
-	})
-}
-
-func sortFoldersByPathNaturally(folders []models.Folder) {
-	sort.SliceStable(folders, func(i, j int) bool {
-		if folders[i].FolderPath == folders[j].FolderPath {
-			return folders[i].ID < folders[j].ID
-		}
-		return naturalLessInsensitive(folders[i].FolderPath, folders[j].FolderPath)
-	})
 }
 
 func (h *PageHandler) ShowFiles(w http.ResponseWriter, r *http.Request) {
 	user := auth.GetUser(r)
 
 	// Get current folder from query param, default to root
-	currentFolder := sanitizeFolderPath(r.URL.Query().Get("folder"))
-
-	// Validate folder exists (root folder "/" is always valid)
-	if currentFolder != "/" {
-		// Check if folder exists in folders table
-		var folderCount int64
-		h.db.Model(&models.Folder{}).Where("user_id = ? AND folder_path = ? AND trashed_at IS NULL", user.ID, currentFolder).Count(&folderCount)
-
-		// Also check if any files exist in this folder path (implicit folders)
-		var fileCount int64
-		if folderCount == 0 {
-			h.db.Model(&models.File{}).Where("user_id = ? AND logical_path = ? AND trashed_at IS NULL", user.ID, currentFolder).Count(&fileCount)
-		}
-
-		// If folder doesn't exist in either table, return 404
-		if folderCount == 0 && fileCount == 0 {
-			http.NotFound(w, r)
-			return
-		}
+	currentFolder := services.SanitizeFolderPath(r.URL.Query().Get("folder"))
+	exists, err := h.folders.Exists(user.ID, currentFolder)
+	if err != nil {
+		writeError(w, err, "Internal server error")
+		return
 	}
-
-	// Pagination parameters
-	page := 1
-	pageSize := 15
-	if p := r.URL.Query().Get("page"); p != "" {
-		if parsed, err := strconv.Atoi(p); err == nil && parsed > 0 {
-			page = parsed
-		}
+	if !exists {
+		http.NotFound(w, r)
+		return
 	}
-	offset := (page - 1) * pageSize
 
 	sortField := r.URL.Query().Get("sort")
+	if sortField != "file_size" && sortField != "created_at" {
+		sortField = "filename"
+	}
 	sortOrder := strings.ToLower(r.URL.Query().Get("order"))
-
-	if sortOrder != "asc" && sortOrder != "desc" {
+	if sortOrder != "desc" {
 		sortOrder = "asc"
 	}
 
-	allowedSorts := map[string]string{
-		"filename":   "original_filename",
-		"file_size":  "file_size",
-		"created_at": "created_at",
+	folderNames, err := h.folders.Subfolders(user.ID, currentFolder)
+	if err != nil {
+		writeError(w, err, "Internal server error")
+		return
 	}
-
-	dbOrderColumn, ok := allowedSorts[sortField]
-	if !ok {
-		dbOrderColumn = "original_filename"
-		sortField = "filename"
+	allFiles, err := h.files.List(user.ID, currentFolder, sortField, sortOrder == "desc")
+	if err != nil {
+		writeError(w, err, "Internal server error")
+		return
 	}
-
-	orderExpression := dbOrderColumn + " " + strings.ToUpper(sortOrder)
-
-	// Get direct subfolders from Folders table (exclude deleted)
-	var folders []models.Folder
-	folderCond, folderArgs := underFolder("folder_path", currentFolder)
-	h.db.Where("user_id = ? AND trashed_at IS NULL", user.ID).
-		Where(folderCond, folderArgs...).
-		Where("SUBSTR(folder_path, ?) NOT LIKE '%/%'", utf8.RuneCountInString(subtreePrefix(currentFolder))+1).
-		Order("folder_path").
-		Find(&folders)
-
-	// Also check for implicit folders (folders that only exist because files are in them)
-	// Exclude deleted files
-	type implicitFolderPath struct {
-		LogicalPath string
+	// Shown as toast notifications
+	failedUploads, err := h.files.FailedUploads(user.ID)
+	if err != nil {
+		writeError(w, err, "Internal server error")
+		return
 	}
-	var implicitFolders []implicitFolderPath
-	fileCond, fileArgs := underFolder("logical_path", currentFolder)
-	h.db.Model(&models.File{}).
-		Select("DISTINCT logical_path").
-		Where("user_id = ? AND trashed_at IS NULL", user.ID).
-		Where(fileCond, fileArgs...).
-		Scan(&implicitFolders)
-
-	// Extract direct subfolder names
-	folderMap := make(map[string]bool)
-
-	// Add explicit folders
-	for _, f := range folders {
-		var relativePath string
-		if currentFolder != "/" {
-			relativePath = strings.TrimPrefix(f.FolderPath, currentFolder+"/")
-		} else {
-			relativePath = strings.TrimPrefix(f.FolderPath, "/")
-		}
-		if relativePath != "" {
-			folderMap[relativePath] = true
-		}
-	}
-
-	// Add implicit folders (only immediate children)
-	for _, sf := range implicitFolders {
-		var relativePath string
-		if currentFolder != "/" {
-			relativePath = strings.TrimPrefix(sf.LogicalPath, currentFolder+"/")
-		} else {
-			relativePath = strings.TrimPrefix(sf.LogicalPath, "/")
-		}
-
-		// Only include direct children (no further slashes)
-		if !strings.Contains(relativePath, "/") && relativePath != "" {
-			folderMap[relativePath] = true
-		}
+	// For the nav badge
+	deletedCount, err := h.files.TrashCount(user.ID)
+	if err != nil {
+		writeError(w, err, "Internal server error")
+		return
 	}
 
 	// FolderInfo holds folder name and sanitized ID for safe HTML rendering
@@ -186,16 +80,6 @@ func (h *PageHandler) ShowFiles(w http.ResponseWriter, r *http.Request) {
 		Name string
 		ID   string
 	}
-
-	// Convert to slice and sort naturally (case-insensitive)
-	// All folders are shown (no pagination for folders)
-	folderNames := make([]string, 0, len(folderMap))
-	for name := range folderMap {
-		folderNames = append(folderNames, name)
-	}
-	sortStringsNaturally(folderNames)
-
-	// Build folder info with sanitized IDs
 	folderInfos := make([]FolderInfo, 0, len(folderNames))
 	for i, name := range folderNames {
 		// Use index-based ID to guarantee uniqueness even if sanitized names collide
@@ -205,43 +89,9 @@ func (h *PageHandler) ShowFiles(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	// Get all files in current folder for natural sorting
-	// Exclude failed uploads - they are shown as toast notifications instead
-	// Exclude deleted files
-	var allFiles []models.File
-
-	query := h.db.Where("user_id = ? AND logical_path = ? AND upload_status != ? AND trashed_at IS NULL",
-		user.ID, currentFolder, "failed")
-
-	if dbOrderColumn != "original_filename" {
-		query = query.Order(orderExpression)
-	}
-
-	query.Find(&allFiles)
-
-	if dbOrderColumn == "original_filename" {
-		if sortOrder == "desc" {
-			sort.SliceStable(allFiles, func(i, j int) bool {
-				return naturalLessInsensitive(allFiles[j].Filename, allFiles[i].Filename)
-			})
-		} else {
-			sortFilesByFilenameNaturally(allFiles)
-		}
-	}
-
 	// Pagination applies only to files (folders are always shown)
-	totalFiles := len(allFiles)
-	var files []models.File
-	if offset < totalFiles {
-		end := min(offset+pageSize, totalFiles)
-		files = allFiles[offset:end]
-	}
-
-	// Calculate pagination info (based on files only)
-	totalPages := (totalFiles + pageSize - 1) / pageSize
-	if totalPages == 0 {
-		totalPages = 1
-	}
+	page := pageParam(r)
+	files, totalPages := paginate(allFiles, page)
 
 	// Build breadcrumb trail
 	type Breadcrumb struct {
@@ -272,23 +122,6 @@ func (h *PageHandler) ShowFiles(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Get flash message if any
-	flashMsg := flash.Get(w, r)
-
-	// Get any failed uploads for this user to show as toast notifications
-	// These will be auto-dismissed after being shown to the user
-	// Exclude deleted files
-	var failedUploads []models.File
-	h.db.Where("user_id = ? AND upload_status = ? AND trashed_at IS NULL", user.ID, "failed").Find(&failedUploads)
-
-	// Count deleted items for nav badge (single query for both files and folders)
-	var deletedCount int64
-	h.db.Raw(`
-		SELECT
-			(SELECT COUNT(*) FROM files WHERE user_id = ? AND trashed_at IS NOT NULL AND deleted_at IS NULL) +
-			(SELECT COUNT(*) FROM folders WHERE user_id = ? AND trashed_at IS NOT NULL AND deleted_at IS NULL) AS total
-	`, user.ID, user.ID).Scan(&deletedCount)
-
 	if err := render(w, "files.html", map[string]any{
 		"Title":         "Files",
 		"User":          user,
@@ -297,10 +130,10 @@ func (h *PageHandler) ShowFiles(w http.ResponseWriter, r *http.Request) {
 		"CurrentFolder": currentFolder,
 		"ParentFolder":  parentFolder,
 		"Breadcrumbs":   breadcrumbs,
-		"Flash":         flashMsg,
+		"Flash":         flash.Get(w, r),
 		"Page":          page,
 		"TotalPages":    totalPages,
-		"TotalFiles":    totalFiles,
+		"TotalFiles":    len(allFiles),
 		"FullWidth":     true,
 		"MaxUploadSize": h.cfg.MaxUploadSize,
 		"FailedUploads": failedUploads,

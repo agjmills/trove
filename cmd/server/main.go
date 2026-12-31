@@ -21,6 +21,7 @@ import (
 	internalMiddleware "github.com/agjmills/trove/internal/middleware"
 	"github.com/agjmills/trove/internal/oidc"
 	"github.com/agjmills/trove/internal/routes"
+	"github.com/agjmills/trove/internal/services"
 	"github.com/agjmills/trove/internal/storage"
 )
 
@@ -77,10 +78,10 @@ func main() {
 	}
 
 	// Repair data left behind by earlier versions
-	if err := handlers.PurgeDeletedUsers(context.Background(), db, storageService); err != nil {
+	if err := services.PurgeDeletedUsers(context.Background(), db, storageService); err != nil {
 		logger.Error("failed to purge deleted users", "error", err)
 	}
-	if err := handlers.RecalculateStorageUsage(db); err != nil {
+	if err := services.RecalculateStorageUsage(db); err != nil {
 		logger.Error("failed to recalculate storage usage", "error", err)
 	}
 
@@ -113,17 +114,17 @@ func main() {
 	uploadCleanupTicker := time.NewTicker(1 * time.Hour)
 	uploadCleanupDone := make(chan struct{})
 
-	uploadHandler := handlers.NewUploadHandler(db, cfg, storageService)
+	chunkedUploads := services.NewChunkedUploadService(db, cfg, storageService)
 	go func() {
 		// Run initial cleanup immediately on startup
-		if err := uploadHandler.CleanupExpiredSessions(); err != nil {
+		if err := chunkedUploads.CleanupExpired(); err != nil {
 			logger.Error("initial upload cleanup failed", "error", err)
 		}
 
 		for {
 			select {
 			case <-uploadCleanupTicker.C:
-				if err := uploadHandler.CleanupExpiredSessions(); err != nil {
+				if err := chunkedUploads.CleanupExpired(); err != nil {
 					logger.Error("upload cleanup failed", "error", err)
 				}
 			case <-uploadCleanupDone:
